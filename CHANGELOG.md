@@ -2,6 +2,16 @@
 
 All notable changes to Ecphoria will be documented in this file.
 
+## [0.2.10] - 2026-12-09
+
+### Security
+
+- *(deps)* serde_json 1.0.157 (RUSTSEC-2026-0649: a RawValue deserialized from a Map skipped JSON validation; RUSTSEC-2026-0650: stack overflow through nested RawValue; RUSTSEC-2026-0659: non-UTF-8 error on a bool map key) (#64).
+
+### Bug Fixes
+
+- *(mcp)* A JSON-RPC notification (no `id`, e.g. `notifications/initialized`) is answered `202 Accepted` with an empty body, as the Streamable HTTP transport requires. It used to get a 200 with a `method not found` body, which strict clients (rmcp, used by goose) reject before falling back to an OAuth flow that stalls their start (#63).
+
 ## [0.2.9] - 2026-11-27
 
 ### Bug Fixes

@@ -2,8 +2,8 @@ apiVersion: v2
 name: ecphoria
 description: The open-source context lake for AI agents
 type: application
-version: 0.2.9
-appVersion: "0.2.9"
+version: 0.2.10
+appVersion: "0.2.10"
 keywords:
   - ai
   - agents
