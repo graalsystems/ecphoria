@@ -13,6 +13,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
@@ -91,6 +92,13 @@ pub async fn handle_mcp(
     tenant_header: Option<Extension<TenantHeader>>,
     Json(req): Json<McpRequest>,
 ) -> Response {
+    // A JSON-RPC notification (no `id`, e.g. `notifications/initialized`) gets no JSON-RPC
+    // response. Streamable HTTP answers an accepted notification with `202 Accepted` and an empty
+    // body; strict clients (rmcp, used by goose) reject a 200 with a body and fall back to an OAuth
+    // flow, which stalls their start. Ecphoria has no notification with an effect, so accept them all.
+    if req.id.is_none() {
+        return StatusCode::ACCEPTED.into_response();
+    }
     let id = req.id.clone();
     let is_initialize = req.method == "initialize";
 
