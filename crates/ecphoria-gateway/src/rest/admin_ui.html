@@ -1,173 +1,151 @@
 <!doctype html>
-<html lang="en">
+<html lang="en"{{THEME_ATTR}}>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Ecphoria Admin</title>
 <style>
-  :root { --bg:#0d1117; --panel:#161b22; --border:#30363d; --fg:#c9d1d9; --accent:#58a6ff; --muted:#8b949e; --ok:#3fb950; --err:#f85149; --warn:#d29922; }
-  * { box-sizing: border-box; }
-  body { margin:0; font:13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; background:var(--bg); color:var(--fg); }
-  header { padding:10px 16px; border-bottom:1px solid var(--border); display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
-  header h1 { font-size:15px; margin:0 8px 0 0; color:var(--accent); }
-  input, button, textarea, select { font:inherit; background:var(--panel); color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:5px 9px; }
-  input { min-width:210px; }
-  button { cursor:pointer; }
-  button:hover { border-color:var(--accent); color:var(--accent); }
-  button.danger:hover { border-color:var(--err); color:var(--err); }
-  nav { display:flex; gap:2px; padding:6px 16px; border-bottom:1px solid var(--border); flex-wrap:wrap; }
-  nav button { background:none; border:1px solid transparent; }
-  nav button.active { border-color:var(--border); color:var(--accent); }
-  main { padding:16px; max-width:1200px; }
-  .panel { display:none; }
-  .panel.active { display:block; }
-  .row { display:flex; gap:8px; margin-bottom:12px; flex-wrap:wrap; align-items:flex-start; }
-  .grow { flex:1; }
-  textarea { width:100%; min-height:64px; resize:vertical; }
-  pre { background:var(--panel); border:1px solid var(--border); border-radius:6px; padding:10px; overflow:auto; max-height:52vh; white-space:pre-wrap; word-break:break-word; margin:6px 0; }
-  table { border-collapse:collapse; width:100%; margin:6px 0; }
-  th, td { border:1px solid var(--border); padding:5px 8px; text-align:left; vertical-align:top; }
-  th { color:var(--muted); }
-  .muted { color:var(--muted); }
-  .ok { color:var(--ok); } .err { color:var(--err); } .warn { color:var(--warn); }
-  .card { border:1px solid var(--border); border-radius:8px; padding:12px; margin-bottom:12px; background:#0f141a; }
-  .card h3 { margin:0 0 6px; font-size:13px; }
-  .card .desc { color:var(--muted); margin-bottom:8px; }
-  .stats { display:flex; gap:10px; flex-wrap:wrap; }
-  .stat { border:1px solid var(--border); border-radius:8px; padding:10px 14px; min-width:130px; background:#0f141a; }
-  .stat .k { color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:.5px; }
-  .stat .v { font-size:20px; margin-top:2px; }
-  a { color:var(--accent); cursor:pointer; }
-  .pill { padding:1px 7px; border-radius:10px; border:1px solid var(--border); font-size:11px; }
-  .pill.running,.pill.pending { color:var(--warn); border-color:var(--warn); }
-  .pill.completed,.pill.active { color:var(--ok); border-color:var(--ok); }
-  .pill.failed,.pill.cancelled { color:var(--err); border-color:var(--err); }
-  .pill.waitingapproval,.pill.waiting_approval { color:var(--accent); border-color:var(--accent); }
-  .tl { border-left:2px solid var(--border); margin:4px 0 4px 6px; padding-left:12px; }
-  .tl-row { position:relative; padding:6px 0; }
-  .tl-row::before { content:""; position:absolute; left:-17px; top:11px; width:8px; height:8px; border-radius:50%; background:var(--muted); }
-  .tl-row.active::before { background:var(--ok); }
-  .tl-row .when { color:var(--muted); font-size:11px; }
-  .tl-row .body { margin-top:2px; white-space:pre-wrap; }
+/*GRAAL_CSS*/
 </style>
+<style>
+  /* Layout only: every colour comes from the graal design system (var(--g-*)). */
+  main { padding:1rem; max-width:75rem; }
+  header.g-toolbar h1 { font-size:1rem; margin:0 .5rem 0 0; color:var(--g-primary-text); }
+  input.g-input, select.g-select { width:auto; min-width:13rem; }
+  textarea.g-textarea { width:100%; min-height:4rem; }
+  input.g-checkbox { min-width:auto; width:auto; }
+  .g-row { margin-bottom:.75rem; align-items:flex-start; }
+  .g-row > .g-grow { flex:1 1 0; }
+  .g-card { margin-bottom:.75rem; }
+  .g-card h3 { font-size:.9375rem; margin:0 0 .375rem; }
+  .g-table-wrap { margin:.375rem 0; }
+  .g-mono-ui { font-family:var(--g-font-mono); }
+  .ok { color:var(--g-success-text); } .err { color:var(--g-danger-text); } .warn { color:var(--g-warning-text); }
+  .g-tab { font:inherit; }
+  .tl-row .when { color:var(--g-muted-foreground); font-size:.75rem; }
+  .tl-row .body { margin-top:.125rem; white-space:pre-wrap; }
+  .tl-row.active::before { background-color:var(--g-success); }
+  svg.graph { border:1px solid var(--g-border); border-radius:var(--g-radius-surface); background-color:var(--g-surface-1); }
+</style>
+{{THEME_LINK}}
 </head>
 <body>
-<header>
+<header class="g-toolbar">
   <h1>◆ Ecphoria Admin</h1>
-  <input id="url" value="" placeholder="http://localhost:8432" />
-  <input id="key" placeholder="API key / JWT (if auth enabled)" />
-  <button onclick="connect()">Connect</button>
-  <span id="status" class="muted">not connected</span>
-  <span class="grow"></span>
+  <input class="g-input" id="url" value="" placeholder="http://localhost:8432" />
+  <input class="g-input" id="key" placeholder="API key / JWT (if auth enabled)" />
+  <button class="g-btn" onclick="connect()">Connect</button>
+  <span id="status" class="g-muted">not connected</span>
+  <span class="g-grow"></span>
   <a href="/metrics" target="_blank">/metrics</a>
 </header>
-<nav id="nav"></nav>
+<nav id="nav" class="g-nav"></nav>
 <main>
-  <section id="overview" class="panel active">
-    <div class="row"><button onclick="loadOverview()">Refresh</button></div>
-    <div id="ov-stats" class="stats"></div>
-    <h3>Cluster</h3><pre id="ov-cluster" class="muted">—</pre>
+  <section id="overview" class="g-panel g-panel--active">
+    <div class="g-row"><button class="g-btn" onclick="loadOverview()">Refresh</button></div>
+    <div id="ov-stats" class="g-stats"></div>
+    <h3>Cluster</h3><pre id="ov-cluster" class="g-pre g-muted">—</pre>
   </section>
 
-  <section id="memory" class="panel">
-    <div class="row">
-      <input id="mem-q" class="grow" placeholder="semantic search query" />
-      <input id="mem-tenant" placeholder="tenant (default)" />
-      <input id="mem-user" placeholder="user_id (optional)" />
-      <input id="mem-k" type="number" value="10" style="min-width:70px" />
-      <button onclick="memSearch()">Search</button>
-      <button onclick="memBrowse()">Browse recent</button>
+  <section id="memory" class="g-panel">
+    <div class="g-row">
+      <input id="mem-q" class="g-input g-grow" placeholder="semantic search query" />
+      <input class="g-input" id="mem-tenant" placeholder="tenant (default)" />
+      <input class="g-input" id="mem-user" placeholder="user_id (optional)" />
+      <input class="g-input" id="mem-k" type="number" value="10" style="min-width:70px" />
+      <button class="g-btn" onclick="memSearch()">Search</button>
+      <button class="g-btn" onclick="memBrowse()">Browse recent</button>
     </div>
     <div id="mem-out"></div>
-    <div class="card">
+    <div class="g-card">
       <h3>Detail — provenance &amp; bi-temporal history</h3>
-      <div class="desc"><b>Search</b> or <b>Browse recent</b>, then per row: <b>why?</b> (provenance), <b>history</b> (bi-temporal timeline), <b>files</b> (attachments), 👍/👎 (feedback), or <b>delete</b>.</div>
-      <pre id="mem-detail" class="muted">select a memory</pre>
+      <div class="g-card__desc"><b>Search</b> or <b>Browse recent</b>, then per row: <b>why?</b> (provenance), <b>history</b> (bi-temporal timeline), <b>files</b> (attachments), 👍/👎 (feedback), or <b>delete</b>.</div>
+      <pre id="mem-detail" class="g-pre g-muted">select a memory</pre>
     </div>
-    <div class="card">
+    <div class="g-card">
       <h3>Add memory</h3>
-      <div class="row">
-        <input id="ma-content" class="grow" placeholder="content (fact)" />
-        <input id="ma-user" placeholder="user_id" />
-        <input id="ma-subject" placeholder="subject (optional)" />
-        <button onclick="memAdd()">Add</button>
+      <div class="g-row">
+        <input id="ma-content" class="g-input g-grow" placeholder="content (fact)" />
+        <input class="g-input" id="ma-user" placeholder="user_id" />
+        <input class="g-input" id="ma-subject" placeholder="subject (optional)" />
+        <button class="g-btn" onclick="memAdd()">Add</button>
       </div>
-      <pre id="ma-out" class="muted">—</pre>
+      <pre id="ma-out" class="g-pre g-muted">—</pre>
     </div>
   </section>
 
-  <section id="graph" class="panel">
-    <p class="muted">Explore the bi-temporal knowledge graph around an entity.</p>
-    <div class="row">
-      <input id="g-entity" class="grow" placeholder="entity (e.g. Alice)" />
-      <input id="g-depth" type="number" value="1" style="min-width:70px" title="hops" />
-      <button onclick="graphExplore()">Explore</button>
+  <section id="graph" class="g-panel">
+    <p class="g-muted">Explore the bi-temporal knowledge graph around an entity.</p>
+    <div class="g-row">
+      <input id="g-entity" class="g-input g-grow" placeholder="entity (e.g. Alice)" />
+      <input class="g-input" id="g-depth" type="number" value="1" style="min-width:70px" title="hops" />
+      <button class="g-btn" onclick="graphExplore()">Explore</button>
     </div>
-    <div class="row">
-      <input id="g-asof" placeholder="as-of (RFC3339, optional)" title="temporal snapshot" />
-      <button onclick="graphCentrality()">Centrality (PageRank)</button>
-      <button onclick="graphCommunities()">Communities</button>
-      <button onclick="graphVisualize()">Visualize</button>
+    <div class="g-row">
+      <input class="g-input" id="g-asof" placeholder="as-of (RFC3339, optional)" title="temporal snapshot" />
+      <button class="g-btn" onclick="graphCentrality()">Centrality (PageRank)</button>
+      <button class="g-btn" onclick="graphCommunities()">Communities</button>
+      <button class="g-btn" onclick="graphVisualize()">Visualize</button>
     </div>
     <div id="g-out"></div>
-    <div class="card">
+    <div class="g-card">
       <h3>Add edge</h3>
-      <div class="row">
-        <input id="ge-src" placeholder="src" />
-        <input id="ge-rel" placeholder="relation" />
-        <input id="ge-dst" placeholder="dst" />
-        <label class="muted"><input id="ge-sup" type="checkbox" style="min-width:auto" /> supersede</label>
-        <button onclick="graphLink()">Link</button>
+      <div class="g-row">
+        <input class="g-input" id="ge-src" placeholder="src" />
+        <input class="g-input" id="ge-rel" placeholder="relation" />
+        <input class="g-input" id="ge-dst" placeholder="dst" />
+        <label class="g-muted"><input class="g-checkbox" id="ge-sup" type="checkbox" style="min-width:auto" /> supersede</label>
+        <button class="g-btn" onclick="graphLink()">Link</button>
       </div>
-      <pre id="ge-out" class="muted">—</pre>
+      <pre id="ge-out" class="g-pre g-muted">—</pre>
     </div>
   </section>
 
-  <section id="contradictions" class="panel">
-    <p class="muted">Human-in-the-loop review queue — subjects with more than one active memory
+  <section id="contradictions" class="g-panel">
+    <p class="g-muted">Human-in-the-loop review queue — subjects with more than one active memory
       (requires <code>cognition.contradiction_review</code>). Keep one; the rest are superseded.</p>
-    <div class="row">
-      <input id="c-user" placeholder="user_id (optional)" />
-      <button onclick="loadContradictions()">Refresh queue</button>
+    <div class="g-row">
+      <input class="g-input" id="c-user" placeholder="user_id (optional)" />
+      <button class="g-btn" onclick="loadContradictions()">Refresh queue</button>
     </div>
     <div id="c-out"></div>
   </section>
 
-  <section id="runs" class="panel">
-    <div class="row">
-      <button onclick="listRuns()">Refresh runs</button>
-      <span class="grow"></span>
-      <input id="ra-agent" value="assistant" style="min-width:120px" />
-      <input id="ra-q" class="grow" placeholder="ask the agent a question…" />
-      <button onclick="runAgent()">Run agent</button>
+  <section id="runs" class="g-panel">
+    <div class="g-row">
+      <button class="g-btn" onclick="listRuns()">Refresh runs</button>
+      <span class="g-grow"></span>
+      <input class="g-input" id="ra-agent" value="assistant" style="min-width:120px" />
+      <input id="ra-q" class="g-input g-grow" placeholder="ask the agent a question…" />
+      <button class="g-btn" onclick="runAgent()">Run agent</button>
     </div>
     <div id="runs-out"></div>
-    <div class="row">
-      <div class="grow"><h3>Run detail</h3><pre id="run-detail" class="muted">select a run</pre></div>
-      <div class="grow"><h3>Trace</h3><pre id="run-trace" class="muted">—</pre></div>
+    <div class="g-row">
+      <div class="g-grow"><h3>Run detail</h3><pre id="run-detail" class="g-pre g-muted">select a run</pre></div>
+      <div class="g-grow"><h3>Trace</h3><pre id="run-trace" class="g-pre g-muted">—</pre></div>
     </div>
-    <div id="run-actions" class="row"></div>
+    <div id="run-actions" class="g-row"></div>
   </section>
 
-  <section id="sql" class="panel">
-    <textarea id="sql-q">SELECT source, event_type, ts FROM episodic ORDER BY ts DESC LIMIT 20</textarea>
-    <div class="row"><button onclick="runSql()">Run query</button><span class="muted">SELECT-only, per-tenant scoped</span></div>
+  <section id="sql" class="g-panel">
+    <textarea class="g-textarea" id="sql-q">SELECT source, event_type, ts FROM episodic ORDER BY ts DESC LIMIT 20</textarea>
+    <div class="g-row"><button class="g-btn" onclick="runSql()">Run query</button><span class="g-muted">SELECT-only, per-tenant scoped</span></div>
     <div id="sql-out"></div>
   </section>
 
-  <section id="sessions" class="panel">
-    <p class="muted">Recall a conversation session's events by id.</p>
-    <div class="row"><input id="sess-id" class="grow" placeholder="session_id" /><button onclick="recallSession()">Recall</button></div>
-    <pre id="sess-recall" class="muted">—</pre>
+  <section id="sessions" class="g-panel">
+    <p class="g-muted">Recall a conversation session's events by id.</p>
+    <div class="g-row"><input id="sess-id" class="g-input g-grow" placeholder="session_id" /><button class="g-btn" onclick="recallSession()">Recall</button></div>
+    <pre id="sess-recall" class="g-pre g-muted">—</pre>
   </section>
 
-  <section id="registry" class="panel">
-    <div class="row"><button onclick="listTriggers()">Triggers</button><button onclick="listTools()">MCP tools</button></div>
-    <pre id="reg-out" class="muted">—</pre>
+  <section id="registry" class="g-panel">
+    <div class="g-row"><button class="g-btn" onclick="listTriggers()">Triggers</button><button class="g-btn" onclick="listTools()">MCP tools</button></div>
+    <pre id="reg-out" class="g-pre g-muted">—</pre>
   </section>
 
-  <section id="ops" class="panel">
-    <p class="muted">Operational actions. Edit the JSON body where shown, then Run. Destructive actions are marked.</p>
+  <section id="ops" class="g-panel">
+    <p class="g-muted">Operational actions. Edit the JSON body where shown, then Run. Destructive actions are marked.</p>
     <div id="ops-cards"></div>
   </section>
 </main>
@@ -185,21 +163,23 @@ async function api(method, path, body) {
 const esc = (v) => String(v == null ? "" : typeof v === "object" ? JSON.stringify(v) : v)
   .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 function table(rows) {
-  if (!rows || !rows.length) return '<p class="muted">no rows</p>';
+  if (!rows || !rows.length) return '<p class="g-muted">no rows</p>';
   const cols = [...new Set(rows.flatMap((r) => Object.keys(r)))];
-  return "<table><thead><tr>" + cols.map((c) => `<th>${c}</th>`).join("") + "</tr></thead><tbody>" +
-    rows.map((r) => "<tr>" + cols.map((c) => `<td>${esc(r[c])}</td>`).join("") + "</tr>").join("") + "</tbody></table>";
+  return "<div class='g-table-wrap'><table class='g-table g-table--compact'><thead><tr>" + cols.map((c) => `<th>${c}</th>`).join("") + "</tr></thead><tbody>" +
+    rows.map((r) => "<tr>" + cols.map((c) => `<td>${esc(r[c])}</td>`).join("") + "</tr>").join("") + "</tbody></table></div>";
 }
-const pill = (s) => `<span class="pill ${esc(String(s || "").toLowerCase())}">${esc(s)}</span>`;
-const errBox = (el, e) => (el.innerHTML = `<pre class="err">${esc(e.message || e)}</pre>`);
+const PILL = { running: "warning", pending: "warning", completed: "success", active: "success", failed: "danger", cancelled: "danger", waitingapproval: "info", waiting_approval: "info" };
+const pillClass = (s) => "g-badge g-badge--" + (PILL[String(s || "").toLowerCase()] || "neutral");
+const pill = (s) => `<span class="${pillClass(s)}">${esc(s)}</span>`;
+const errBox = (el, e) => (el.innerHTML = `<pre class="g-pre err">${esc(e.message || e)}</pre>`);
 
 // ---- tabs ----
 const TABS = [["overview","Overview"],["memory","Memory"],["graph","Graph"],["contradictions","Contradictions"],["runs","Agent runs"],["sql","SQL"],["sessions","Sessions"],["registry","Triggers/Tools"],["ops","Admin ops"]];
-$("nav").innerHTML = TABS.map(([id,label],i)=>`<button data-tab="${id}" class="${i===0?"active":""}">${label}</button>`).join("");
+$("nav").innerHTML = TABS.map(([id,label],i)=>`<button data-tab="${id}" class="g-tab ${i===0?"g-tab--active":""}">${label}</button>`).join("");
 document.querySelectorAll("nav button").forEach((b) => b.onclick = () => {
-  document.querySelectorAll("nav button").forEach((x) => x.classList.remove("active"));
-  document.querySelectorAll(".panel").forEach((x) => x.classList.remove("active"));
-  b.classList.add("active"); $(b.dataset.tab).classList.add("active");
+  document.querySelectorAll("nav button").forEach((x) => x.classList.remove("g-tab--active"));
+  document.querySelectorAll(".g-panel").forEach((x) => x.classList.remove("g-panel--active"));
+  b.classList.add("g-tab--active"); $(b.dataset.tab).classList.add("g-panel--active");
 });
 
 // Delegated listeners — run rows/actions carry their data in escaped data-* attributes rather than
@@ -233,7 +213,7 @@ async function loadOverview() {
     stats.push(["embed failures", parseMetric(m, "ecphoria_memory_embed_failures_total") ?? 0]);
     const leader = parseMetric(m, "ecphoria_raft_is_leader"); if (leader != null) stats.push(["raft leader", leader ? "yes" : "no"]);
   } catch {}
-  $("ov-stats").innerHTML = stats.map(([k,v]) => `<div class="stat"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join("");
+  $("ov-stats").innerHTML = stats.map(([k,v]) => `<div class="g-stat"><div class="g-stat__label">${esc(k)}</div><div class="g-stat__value">${esc(v)}</div></div>`).join("");
   try { $("ov-cluster").textContent = JSON.stringify(await api("GET", "/cluster/status"), null, 2); }
   catch (e) { $("ov-cluster").textContent = "single-node (no /cluster/status): " + (e.message||e); }
 }
@@ -241,14 +221,14 @@ async function loadOverview() {
 // ---- memory ----
 // Shared row renderer for both search results ([{memory,score}]) and browse ([memory]).
 function memRowsHTML(items) {
-  return "<table><thead><tr><th>content</th><th>subject</th><th>score</th><th>actions</th></tr></thead><tbody>" +
+  return "<div class='g-table-wrap'><table class='g-table g-table--compact'><thead><tr><th>content</th><th>subject</th><th>score</th><th>actions</th></tr></thead><tbody>" +
     items.map((h) => { const m = h.memory || h; const id = esc(m.id);
       const score = (h.score != null) ? h.score.toFixed(3) : "—";
       return `<tr><td>${esc(m.content)}</td><td>${esc(m.subject)}</td><td>${score}</td>` +
         `<td><a data-mem-why="${id}">why?</a> · <a data-mem-hist="${id}">history</a> · <a data-mem-files="${id}">files</a> · ` +
         `<a data-mem-fb="${id}" data-verdict="helpful">👍</a> <a data-mem-fb="${id}" data-verdict="wrong">👎</a> · ` +
         `<a class="err" data-mem-del="${id}">delete</a></td></tr>`;
-    }).join("") + "</tbody></table>";
+    }).join("") + "</tbody></table></div>";
 }
 async function memSearch() {
   const body = { query: $("mem-q").value, k: Number($("mem-k").value) || 10 };
@@ -256,7 +236,7 @@ async function memSearch() {
   const u = $("mem-user").value.trim(); if (u) body.user_id = u;
   try { const j = await api("POST", "/api/v1/memories/search", body);
     const rows = (j.results || []);
-    $("mem-out").innerHTML = rows.length ? memRowsHTML(rows) : '<p class="muted">no results</p>';
+    $("mem-out").innerHTML = rows.length ? memRowsHTML(rows) : '<p class="g-muted">no results</p>';
   } catch (e) { errBox($("mem-out"), e); }
 }
 // Browse recent memories without a query — the curation entry point.
@@ -266,18 +246,18 @@ async function memBrowse() {
   const u = $("mem-user").value.trim(); if (u) path += "&user_id=" + encodeURIComponent(u);
   try { const j = await api("GET", path);
     const rows = (j.memories || []);
-    $("mem-out").innerHTML = rows.length ? memRowsHTML(rows) : '<p class="muted">no memories</p>';
+    $("mem-out").innerHTML = rows.length ? memRowsHTML(rows) : '<p class="g-muted">no memories</p>';
   } catch (e) { errBox($("mem-out"), e); }
 }
 // Render a memory's bi-temporal history as a timeline (the differentiator Obsidian can't do).
 function renderTimeline(hist) {
   const vs = hist.history || hist.versions || (Array.isArray(hist) ? hist : []);
-  if (!vs.length) return '<span class="muted">no history</span>';
-  return '<div class="tl">' + vs.map((v) => {
+  if (!vs.length) return '<span class="g-muted">no history</span>';
+  return '<div class="g-timeline">' + vs.map((v) => {
     const active = String(v.state || "").toLowerCase() === "active";
     const to = v.valid_to || "now";
-    return `<div class="tl-row ${active ? "active" : ""}">` +
-      `<span class="pill ${esc(String(v.state || "").toLowerCase())}">${esc(v.state || "")}</span> ` +
+    return `<div class="g-timeline__item tl-row ${active ? "active" : ""}">` +
+      `${pill(v.state || "")} ` +
       `<span class="when">v${esc(v.version)} · ${esc(v.valid_from)} → ${esc(to)}</span>` +
       `<div class="body">${esc(v.content)}</div></div>`;
   }).join("") + '</div>';
@@ -322,7 +302,7 @@ async function graphCommunities() {
   try { const j = await api("GET", "/api/v1/memories/graph/communities" + asofQ());
     const comms = (j.communities || []);
     $("g-out").innerHTML = "<h3>Communities (" + comms.length + ")</h3>" +
-      comms.map((c, i) => `<div class="card"><b>#${i + 1}</b> <span class="muted">(${c.length})</span><div>${c.map(esc).join(", ")}</div></div>`).join("");
+      comms.map((c, i) => `<div class="g-card"><b>#${i + 1}</b> <span class="g-muted">(${c.length})</span><div>${c.map(esc).join(", ")}</div></div>`).join("");
   } catch (e) { errBox($("g-out"), e); }
 }
 // Deterministic force-directed layout (no randomness → same graph renders identically, and it's
@@ -376,11 +356,14 @@ function graphLayout(nodeIds, edges, W = 720, H = 460, iters = 220) {
 }
 // Build an SVG string from positions + per-node rank (radius) + community (color).
 function graphSvg(nodeIds, edges, pos, rank, comm, W = 720, H = 460) {
-  const palette = ["#58a6ff", "#3fb950", "#d29922", "#f85149", "#bc8cff", "#39c5cf", "#db61a2", "#c9d1d9"];
+  const css = typeof getComputedStyle === "function" && document.documentElement ? getComputedStyle(document.documentElement) : null;
+  const tok = (name) => (css && css.getPropertyValue(name).trim()) || "currentColor";
+  const palette = [1, 2, 3, 4, 5].map((n) => tok("--g-chart-" + n));
+  const edgeColor = tok("--g-border"), labelColor = tok("--g-foreground");
   const maxR = Math.max(0.0001, ...nodeIds.map((id) => rank[id] || 0));
   const lines = edges
     .filter((e) => pos[e.src] && pos[e.dst])
-    .map((e) => `<line x1="${pos[e.src].x.toFixed(1)}" y1="${pos[e.src].y.toFixed(1)}" x2="${pos[e.dst].x.toFixed(1)}" y2="${pos[e.dst].y.toFixed(1)}" stroke="#30363d" stroke-width="1"/>`)
+    .map((e) => `<line x1="${pos[e.src].x.toFixed(1)}" y1="${pos[e.src].y.toFixed(1)}" x2="${pos[e.dst].x.toFixed(1)}" y2="${pos[e.dst].y.toFixed(1)}" stroke="${edgeColor}" stroke-width="1"/>`)
     .join("");
   const nodes = nodeIds
     .map((id) => {
@@ -388,10 +371,10 @@ function graphSvg(nodeIds, edges, pos, rank, comm, W = 720, H = 460) {
       const r = 5 + 13 * Math.sqrt((rank[id] || 0) / maxR);
       const color = palette[(comm[id] ?? 0) % palette.length];
       return `<g><circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${r.toFixed(1)}" fill="${color}" fill-opacity="0.85"/>` +
-        `<text x="${p.x.toFixed(1)}" y="${(p.y - r - 2).toFixed(1)}" font-size="10" fill="#c9d1d9" text-anchor="middle">${esc(id)}</text></g>`;
+        `<text x="${p.x.toFixed(1)}" y="${(p.y - r - 2).toFixed(1)}" font-size="10" fill="${labelColor}" text-anchor="middle">${esc(id)}</text></g>`;
     })
     .join("");
-  return `<svg viewBox="0 0 ${W} ${H}" width="100%" style="border:1px solid #30363d;border-radius:8px;background:#0f141a">${lines}${nodes}</svg>`;
+  return `<svg class="graph" viewBox="0 0 ${W} ${H}" width="100%">${lines}${nodes}</svg>`;
 }
 async function graphVisualize() {
   try {
@@ -405,10 +388,10 @@ async function graphVisualize() {
     const rank = {}; (centR.nodes || []).forEach((n) => (rank[n.node] = n.pagerank));
     const comm = {}; (commR.communities || []).forEach((c, i) => c.forEach((id) => (comm[id] = i)));
     const ids = [...new Set(edges.flatMap((e) => [e.src, e.dst]))];
-    if (!ids.length) { $("g-out").innerHTML = '<p class="muted">no graph edges yet</p>'; return; }
+    if (!ids.length) { $("g-out").innerHTML = '<p class="g-muted">no graph edges yet</p>'; return; }
     const pos = graphLayout(ids, edges);
     $("g-out").innerHTML = `<h3>Knowledge graph (${ids.length} nodes, ${edges.length} edges)</h3>` +
-      '<p class="muted">size = PageRank · color = community</p>' + graphSvg(ids, edges, pos, rank, comm);
+      '<p class="g-muted">size = PageRank · color = community</p>' + graphSvg(ids, edges, pos, rank, comm);
   } catch (e) { errBox($("g-out"), e); }
 }
 async function graphLink() {
@@ -422,12 +405,12 @@ async function loadContradictions() {
   const u = $("c-user").value.trim();
   try { const j = await api("GET", "/api/v1/memories/contradictions" + (u ? "?user_id=" + encodeURIComponent(u) : ""));
     const groups = (j.contradictions || []);
-    if (!groups.length) { $("c-out").innerHTML = '<p class="muted">no contradictions — the queue is empty.</p>'; return; }
-    $("c-out").innerHTML = groups.map((g) => `<div class="card"><h3>subject: ${esc(g.subject)} <span class="muted">(${g.memories.length} active)</span></h3>` +
-      "<table><thead><tr><th>content</th><th>importance</th><th>keep this</th></tr></thead><tbody>" +
+    if (!groups.length) { $("c-out").innerHTML = '<p class="g-muted">no contradictions — the queue is empty.</p>'; return; }
+    $("c-out").innerHTML = groups.map((g) => `<div class="g-card"><h3>subject: ${esc(g.subject)} <span class="g-muted">(${g.memories.length} active)</span></h3>` +
+      "<div class='g-table-wrap'><table class='g-table g-table--compact'><thead><tr><th>content</th><th>importance</th><th>keep this</th></tr></thead><tbody>" +
       g.memories.map((m) => `<tr><td>${esc(m.content)}</td><td>${esc(m.importance)}</td>` +
-        `<td><button data-c-keep="${esc(m.id)}" data-c-subject="${esc(g.subject)}" data-c-user="${esc(u)}">keep</button></td></tr>`).join("") +
-      "</tbody></table></div>").join("");
+        `<td><button class="g-btn" data-c-keep="${esc(m.id)}" data-c-subject="${esc(g.subject)}" data-c-user="${esc(u)}">keep</button></td></tr>`).join("") +
+      "</tbody></table></div></div>").join("");
   } catch (e) { errBox($("c-out"), e); }
 }
 $("c-out").addEventListener("click", async (e) => {
@@ -442,8 +425,8 @@ $("c-out").addEventListener("click", async (e) => {
 async function listRuns() {
   try { const j = await api("GET", "/api/v1/runs?limit=50");
     const rows = (j.runs || []);
-    $("runs-out").innerHTML = "<table><thead><tr><th>id</th><th>agent</th><th>status</th><th>created</th></tr></thead><tbody>" +
-      rows.map((r) => `<tr><td><a data-run-id="${esc(r.id)}">${esc(String(r.id).slice(0,8))}…</a></td><td>${esc(r.agent_id)}</td><td>${pill(r.status)}</td><td>${esc(r.created_at)}</td></tr>`).join("") + "</tbody></table>";
+    $("runs-out").innerHTML = "<div class='g-table-wrap'><table class='g-table g-table--compact'><thead><tr><th>id</th><th>agent</th><th>status</th><th>created</th></tr></thead><tbody>" +
+      rows.map((r) => `<tr><td><a data-run-id="${esc(r.id)}">${esc(String(r.id).slice(0,8))}…</a></td><td>${esc(r.agent_id)}</td><td>${pill(r.status)}</td><td>${esc(r.created_at)}</td></tr>`).join("") + "</tbody></table></div>";
   } catch (e) { errBox($("runs-out"), e); }
 }
 async function openRun(id) {
@@ -455,11 +438,11 @@ async function openRun(id) {
     const st = String(r.status || "").toLowerCase();
     const acts = [];
     if (st === "waitingapproval" || st === "waiting_approval") {
-      acts.push(`<button data-act="/approve" data-approve="true">Approve</button>`);
-      acts.push(`<button class="danger" data-act="/approve" data-approve="false">Reject</button>`);
+      acts.push(`<button class="g-btn" data-act="/approve" data-approve="true">Approve</button>`);
+      acts.push(`<button class="g-btn g-btn--danger" data-act="/approve" data-approve="false">Reject</button>`);
     }
-    acts.push(`<button data-act="/resume">Resume</button>`);
-    acts.push(`<button class="danger" data-act="/cancel">Cancel</button>`);
+    acts.push(`<button class="g-btn" data-act="/resume">Resume</button>`);
+    acts.push(`<button class="g-btn g-btn--danger" data-act="/cancel">Cancel</button>`);
     $("run-actions").dataset.runId = id;
     $("run-actions").innerHTML = acts.join(" ");
   } catch (e) { errBox($("run-detail"), e); }
@@ -469,7 +452,7 @@ async function runAct(id, suffix, body) {
   catch (e) { errBox($("run-detail"), e); }
 }
 async function runAgent() {
-  $("runs-out").innerHTML = '<p class="muted">running agent…</p>';
+  $("runs-out").innerHTML = '<p class="g-muted">running agent…</p>';
   try { await api("POST", "/api/v1/agents/run", { agent_id: $("ra-agent").value, question: $("ra-q").value }); listRuns(); }
   catch (e) { errBox($("runs-out"), e); }
 }
@@ -510,15 +493,15 @@ const OPS = [
   { name: "Audit log", method: "GET", path: "/api/v1/admin/audit?limit=50", desc: "Query the durable auth/audit log (requires auth enabled)." },
 ];
 $("ops-cards").innerHTML = OPS.map((op, i) => `
-  <div class="card">
-    <h3>${esc(op.name)} <span class="muted">${op.method} ${esc(op.path)}</span></h3>
-    <div class="desc">${esc(op.desc)}</div>
-    <div class="row">
-      <input id="op-path-${i}" class="grow" value="${esc(op.path)}" />
-      ${op.body !== undefined ? `<button class="${op.danger ? "danger" : ""}" onclick="runOp(${i},true)">Run</button>` : `<button class="${op.danger ? "danger" : ""}" onclick="runOp(${i},false)">Run</button>`}
+  <div class="g-card">
+    <h3>${esc(op.name)} <span class="g-muted">${op.method} ${esc(op.path)}</span></h3>
+    <div class="g-card__desc">${esc(op.desc)}</div>
+    <div class="g-row">
+      <input id="op-path-${i}" class="g-input g-grow" value="${esc(op.path)}" />
+      ${op.body !== undefined ? `<button class="g-btn ${op.danger ? "g-btn--danger" : ""}" onclick="runOp(${i},true)">Run</button>` : `<button class="g-btn ${op.danger ? "g-btn--danger" : ""}" onclick="runOp(${i},false)">Run</button>`}
     </div>
-    ${op.body !== undefined ? `<textarea id="op-body-${i}">${esc(JSON.stringify(op.body, null, 2))}</textarea>` : ""}
-    <pre id="op-out-${i}" class="muted">—</pre>
+    ${op.body !== undefined ? `<textarea class="g-textarea" id="op-body-${i}">${esc(JSON.stringify(op.body, null, 2))}</textarea>` : ""}
+    <pre id="op-out-${i}" class="g-pre g-muted">—</pre>
   </div>`).join("");
 async function runOp(i, hasBody) {
   const op = OPS[i]; const out = $("op-out-" + i); const path = $("op-path-" + i).value;
