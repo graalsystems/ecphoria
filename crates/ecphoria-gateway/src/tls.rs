@@ -21,8 +21,16 @@
 //! and, if valid, swapped in for **new** connections (live ones keep what they negotiated). An
 //! unreadable or mismatched pair is logged and the previous certificate stays in service.
 //!
-//! gRPC (9432) is a separate tonic listener and is **not** covered by this: it serves plaintext
-//! h2c unless a mesh terminates TLS in front of it.
+//! ## gRPC (9432)
+//!
+//! When `gateway.tls` is set the gRPC port serves TLS too, with the **same certificate and the
+//! same reload**: [`SharedAcceptor`] keeps a second acceptor built from the same pair whose ALPN
+//! list is `h2` only (gRPC needs HTTP/2; a client that does not offer `h2` fails the handshake),
+//! and [`grpc_incoming`] feeds tonic with already-handshaken connections through
+//! `serve_with_incoming_shutdown`. There is no clear-text fallback: a plaintext client is
+//! refused (its bytes are not a TLS ClientHello), and a certificate that cannot be loaded is a
+//! startup error (the acceptor is loaded before anything is bound). Without `gateway.tls`, gRPC
+//! stays plaintext h2c, as before.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -263,26 +271,130 @@ pub fn client_config_trusting(pem: &[u8]) -> Result<tokio_rustls::rustls::Client
     Ok(config)
 }
 
-/// The gateway's acceptor, swappable while the server runs.
+/// The gateway's acceptors, swappable while the server runs: the HTTP one (`h2` + `http/1.1`) and
+/// the gRPC one (`h2` only), always built from the same certificate pair and replaced together.
 #[derive(Clone)]
-pub struct SharedAcceptor(Arc<RwLock<TlsAcceptor>>);
+pub struct SharedAcceptor(Arc<RwLock<(TlsAcceptor, TlsAcceptor)>>);
+
+fn acceptors(config: ServerConfig) -> (TlsAcceptor, TlsAcceptor) {
+    let mut grpc = config.clone();
+    grpc.alpn_protocols = vec![b"h2".to_vec()];
+    (
+        TlsAcceptor::from(Arc::new(config)),
+        TlsAcceptor::from(Arc::new(grpc)),
+    )
+}
 
 impl SharedAcceptor {
     /// Load the pair; an error here is a startup error.
     pub fn load(paths: &TlsPaths) -> crate::Result<Self> {
         let config = server_config(paths).map_err(|e| crate::Error::Tls(e.to_string()))?;
-        Ok(Self(Arc::new(RwLock::new(TlsAcceptor::from(Arc::new(
-            config,
-        ))))))
+        Ok(Self(Arc::new(RwLock::new(acceptors(config)))))
     }
 
     fn current(&self) -> TlsAcceptor {
-        self.0.read().clone()
+        self.0.read().0.clone()
+    }
+
+    fn current_grpc(&self) -> TlsAcceptor {
+        self.0.read().1.clone()
     }
 
     fn replace(&self, config: ServerConfig) {
-        *self.0.write() = TlsAcceptor::from(Arc::new(config));
+        *self.0.write() = acceptors(config);
     }
+
+    /// Re-read the pair from `paths` and swap it in (what [`spawn_reload`] does on a change).
+    pub fn reload(&self, paths: &TlsPaths) -> Result<(), Box<dyn std::error::Error>> {
+        self.replace(server_config(paths)?);
+        Ok(())
+    }
+}
+
+/// An accepted, handshaken gRPC connection, as tonic wants it.
+pub struct GrpcTlsStream(tokio_rustls::server::TlsStream<tokio::net::TcpStream>);
+
+impl tokio::io::AsyncRead for GrpcTlsStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for GrpcTlsStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+impl tonic::transport::server::Connected for GrpcTlsStream {
+    type ConnectInfo = tonic::transport::server::TcpConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.0.get_ref().0.connect_info()
+    }
+}
+
+/// Accept TCP on `listener`, do the TLS handshake with the shared gRPC acceptor (current
+/// certificate at accept time, `h2` only) and yield the connections that completed it. A failed
+/// or timed-out handshake — including a clear-text client — is dropped and logged at debug level.
+/// The accept loop ends when the returned stream is dropped.
+pub fn grpc_incoming(
+    listener: TcpListener,
+    acceptor: SharedAcceptor,
+) -> impl futures::Stream<Item = Result<GrpcTlsStream, std::io::Error>> {
+    let (tx, rx) = tokio::sync::mpsc::channel::<GrpcTlsStream>(64);
+    tokio::spawn(async move {
+        loop {
+            let tcp = tokio::select! {
+                _ = tx.closed() => break,
+                accepted = listener.accept() => match accepted {
+                    Ok((tcp, _)) => tcp,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "gRPC TLS: accept failed");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                },
+            };
+            let acceptor = acceptor.current_grpc();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {
+                    Ok(Ok(tls)) => {
+                        let _ = tx.send(GrpcTlsStream(tls)).await;
+                    }
+                    Ok(Err(e)) => tracing::debug!(error = %e, "gRPC TLS: handshake failed"),
+                    Err(_) => tracing::debug!("gRPC TLS: handshake timed out"),
+                }
+            });
+        }
+    });
+    futures::stream::unfold(
+        rx,
+        |mut rx| async move { rx.recv().await.map(|c| (Ok(c), rx)) },
+    )
 }
 
 fn server_config(paths: &TlsPaths) -> Result<ServerConfig, Box<dyn std::error::Error>> {
@@ -316,9 +428,8 @@ pub fn spawn_reload(
             }
             // A rotation writes two files; a half-finished one fails the pair check below and is
             // retried on the next tick, because `last` is only advanced on success.
-            match server_config(&paths) {
-                Ok(config) => {
-                    acceptor.replace(config);
+            match acceptor.reload(&paths) {
+                Ok(()) => {
                     last = now;
                     metrics::counter!("ecphoria_gateway_tls_reloads_total", "outcome" => "ok")
                         .increment(1);

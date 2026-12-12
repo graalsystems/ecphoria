@@ -258,13 +258,18 @@ heading trail. Re-posting the same `path` supersedes the sections whose text cha
 rest, and expires any that vanished. Returns
 `{ path, chunks, inserted, superseded, confirmed, removed }`.
 
+This route cannot state an audience or facets: it is a content-only update. A document that
+already exists keeps its current ACL and facets (a restricted document stays restricted with the
+same principals); a new one is created unrestricted with no facets. Use `/documents/batch` or
+`/documents/acl` to set them.
+
 Pass `valid_from` — the source commit date — so the timeline reflects when the documentation
 changed rather than when the import ran. See [Knowledge base](./knowledge-base.md).
 
 ### Documents API (batch, permissions, search, read)
 
 ```bash
-POST /api/v1/documents          # writer/admin; {path, content, project?, valid_from?, metadata?}; a one-item batch (replicated), flat response
+POST /api/v1/documents          # writer/admin; {path, content, project?, valid_from?, metadata?}; a one-item batch (replicated), content-only: keeps an existing document's acl + facets, flat response
 POST /api/v1/documents/batch    # writer/admin; {project, documents:[{path, content, valid_from?, acl?, facets?, metadata?}]}
 POST /api/v1/documents/acl      # writer/admin; {project, updates:[{path, acl}]}  (null = unrestricted, [] = nobody)
 POST /api/v1/documents/expire   # writer/admin; {project, paths:[...]}

@@ -529,6 +529,7 @@ impl GatewayServer {
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
         let http_tls = tls_acceptor.is_some();
+        let grpc_tls = tls_acceptor.clone();
         let mut tls_reload = None;
         let http_task = match tls_acceptor {
             Some(acceptor) => {
@@ -586,6 +587,7 @@ impl GatewayServer {
             engine.clone(),
             grpc_auth,
             grpc_shard,
+            grpc_tls,
         )
         .await
         {

@@ -399,8 +399,10 @@ paths:
         sections whose text changed, confirms the rest, and expires any that vanished. Writer or
         admin only. A one-item `POST /documents/batch`: planned read-only, then written locally or,
         in a cluster, as Raft entries, so followers receive the rows. `project` is optional here
-        (sections are stored without one); as in the batch route the request states the audience in
-        full, so no ACL means unrestricted.
+        (sections are stored without one). The route has no way to state an audience, so it is a
+        content-only update: an existing document keeps its current ACL and facets (source,
+        container, title, ...); a document that does not exist yet is created unrestricted with no
+        facets. Use `/documents/batch` or `/documents/acl` to change them.
       requestBody:
         required: true
         content:

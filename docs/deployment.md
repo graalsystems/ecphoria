@@ -271,7 +271,7 @@ All optional; empty / `0` / `false` means "off / use default". Comma-separated l
 | `gateway.oidc.jwks_uri` | `ECPHORIA_GATEWAY__OIDC__JWKS_URI` | | JWKS URI (defaults to `<issuer>/.well-known/jwks.json` if empty) |
 | `gateway.oidc.audience` | `ECPHORIA_GATEWAY__OIDC__AUDIENCE` | | Expected `aud` claim |
 | `gateway.oidc.role_claim` | `ECPHORIA_GATEWAY__OIDC__ROLE_CLAIM` | `roles` | JWT claim carrying RBAC roles |
-| `gateway.tls.cert_path` / `key_path` | `ECPHORIA_GATEWAY__TLS__CERT_PATH` / `..__KEY_PATH` | | PEM cert+key: the HTTP port (8432: REST, MCP, proxy, `/health`, `/metrics`, Raft RPC routes) then serves **https only**; a plain-http client is refused. Both or neither: one without the other refuses to start. See [Gateway TLS](#gateway-tls) |
+| `gateway.tls.cert_path` / `key_path` | `ECPHORIA_GATEWAY__TLS__CERT_PATH` / `..__KEY_PATH` | | PEM cert+key: the HTTP port (8432: REST, MCP, proxy, `/health`, `/metrics`, Raft RPC routes) then serves **https only**; a plain-http client is refused. The gRPC port (9432) serves TLS with the same certificate and reload (h2 only), no clear-text fallback. Both or neither: one without the other refuses to start. See [Gateway TLS](#gateway-tls) |
 | `gateway.request_timeout_secs` | `ECPHORIA_GATEWAY__REQUEST_TIMEOUT_SECS` | `30` | HTTP request deadline. A hit answers `504` with `{"error":{"code":"REQUEST_TIMEOUT"}}`; retrying is safe |
 | `gateway.documents_timeout_secs` | `ECPHORIA_GATEWAY__DOCUMENTS_TIMEOUT_SECS` | `300` | Deadline for document **writes** (`POST /api/v1/documents`, `/batch`, `/acl`, `/expire`, `/prune`); `0` = the default (`300`). A re-sent batch is idempotent (unchanged sections are confirmed, not duplicated). In a cluster, a follower forwarding a write to the leader waits as long as the longer of the two deadlines |
 | `gateway.pg_tls.cert_path` / `key_path` | `ECPHORIA_GATEWAY__PG_TLS__CERT_PATH` / `..__KEY_PATH` | | PEM cert+key enabling TLS on the PG-wire listener (encrypts the password = API key in transit) |
@@ -516,13 +516,18 @@ key_path  = "/etc/ecphoria/tls/tls.key"
 ```
 
 - The HTTP port serves TLS 1.2/1.3 (ALPN `h2`, `http/1.1`) with the same rustls stack as PG-wire TLS.
-  Plain http to that port is refused; `/health` and `/ready` are served over https, so probes need
+  Plain http to that port is refused (as is clear-text gRPC on 9432); `/health` and `/ready` are served over https, so probes need
   `scheme: HTTPS` (the chart does this).
 - Both paths or neither. A missing, unreadable or mismatched pair **refuses to start** rather than
   fall back to clear text.
 - The cert/key files are polled every 30 s; a renewed pair is picked up without a restart and a broken
   pair keeps the previous certificate. Graceful shutdown drains for up to 10 s.
-- **Not covered:** gRPC (9432) stays plaintext (use a mesh or NetworkPolicy), and the Raft RPC
+- **gRPC (9432) uses the same certificate and the same reload.** With `gateway.tls` set the gRPC
+  port serves TLS (ALPN `h2` only) from the same files; a renewed pair is picked up for new
+  connections together with the HTTP port, and a plaintext gRPC client is refused (there is no
+  clear-text fallback; a certificate that cannot be loaded refuses to start). Clients must use
+  `https://` / a TLS channel and trust the certificate (name = one of its SANs). Without
+  `gateway.tls`, gRPC stays plaintext h2c as before. The Raft RPC
   transport shares the HTTP port and so is encrypted, but peer identity is still the shared
   `cluster.secret`, not a client certificate.
 - **Leader forwarding over TLS:** set `cluster.peer_http` entries to `https://…`. The follower trusts
@@ -648,7 +653,7 @@ Security controls are summarized here; see [security.md](security.md) and
 - [ ] **Auth**: `gateway.auth_enabled = true` with real credentials (or OIDC); `jwt_secret` ≥32 bytes.
       (Ecphoria refuses to start unauthenticated on a non-loopback bind unless `allow_insecure=true`.)
 - [ ] **Hashed keys**: provide `api_keys` pre-hashed as `sha256:<hex>@tenant:role` (no plaintext at rest).
-- [ ] **TLS**: front REST/gRPC with a TLS-terminating proxy/Ingress. **PG wire (:5432) has no TLS** —
+- [ ] **TLS**: set `gateway.tls` (REST **and** gRPC serve TLS, same certificate) or front them with a TLS-terminating proxy/Ingress. **PG wire (:5432) has no TLS** —
       keep it on loopback / a private subnet (its password is the API key).
 - [ ] **Cluster secret**: set `ECPHORIA_CLUSTER__SECRET` on every node (multi-node).
 - [ ] **Webhooks**: per-source `webhook_secrets` + `webhook_require_signature = true` (fail-closed).

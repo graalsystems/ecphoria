@@ -13,7 +13,22 @@
 //! kb_scale --phase search --dir D --sections 200000        # cold start, queries, recall, leak check
 //! kb_scale --phase search --dir D --sections 200000 --drop-saved-index   # cold start without it
 //! kb_scale --phase search --dir D --sections 200000 --profile multilingual
+//! kb_scale --phase search --dir D --sections 200000 --threads 8   # concurrent readers: p50/p95/p99 + QPS
+//! kb_scale --phase ingest --dir D --sections 200000 --save-during-ingest-every 20000
 //! ```
+//!
+//! `--threads N` (default 1): the latency phase runs each reader class's queries from N concurrent
+//! workers against the one engine and prints, per class, p50/p95/p99 and `qps` (queries over the
+//! wall time of that class), labelled `threads=N`. Per-query latency includes queueing inside the
+//! engine, which is the point.
+//!
+//! `--save-during-ingest-every DOCS` (ingest phase): every DOCS ingested documents a save of the
+//! memory vector index (`persist_memory_index`, what the server's periodic hook calls) is started
+//! in the background while ingestion goes on, never two at once. The run prints
+//! `save_during_ingest` (number of saves, duration min/median/max) and `ingest_batch_latency`
+//! (plan + apply time per batch: p50/p99/max over all batches, and the same split into batches
+//! that overlapped a save and those that did not), so the pause a save causes is read as the gap
+//! between the two `max_ms` values.
 //!
 //! Every phase prints `KB_SCALE key=value ...` lines; the run fails (exit 1) if a single hit falls
 //! outside the reader's permissions.
@@ -26,7 +41,7 @@
 
 use std::collections::BinaryHeap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -69,6 +84,8 @@ struct Args {
     replay_margin_secs: Option<u64>,
     skip_recall: bool,
     label: String,
+    threads: usize,
+    save_during_ingest_every: u64,
 }
 
 fn parse_args() -> Args {
@@ -91,6 +108,8 @@ fn parse_args() -> Args {
         replay_margin_secs: None,
         skip_recall: false,
         label: String::new(),
+        threads: 1,
+        save_during_ingest_every: 0,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -142,6 +161,12 @@ fn parse_args() -> Args {
             }
             "--skip-recall" => a.skip_recall = true,
             "--label" => a.label = val(),
+            "--threads" => {
+                a.threads = val().parse::<usize>().expect("--threads").max(1);
+            }
+            "--save-during-ingest-every" => {
+                a.save_during_ingest_every = val().parse().expect("--save-during-ingest-every")
+            }
             other => {
                 eprintln!("unknown flag {other}");
                 std::process::exit(2)
@@ -445,11 +470,16 @@ fn normalize(v: &mut [f32]) {
 
 // ── The synthetic embedder ───────────────────────────────────────────────────────────────────
 
+tokio::task_local! {
+    /// The query vector of the search running in this task (set with `QUERY_VECTOR.scope`), so
+    /// concurrent workers each embed their own query.
+    static QUERY_VECTOR: Vec<f32>;
+}
+
 /// Returns the pre-computed vector of the section named in the text (`sec<N>x`), or the query
-/// vector the benchmark parked in `slot` for the next query.
+/// vector the running task parked in `QUERY_VECTOR`.
 struct SynthEmbedding {
     world: Arc<World>,
-    slot: Mutex<Option<Vec<f32>>>,
 }
 
 fn section_in(text: &str) -> Option<u64> {
@@ -463,7 +493,7 @@ fn section_in(text: &str) -> Option<u64> {
 impl EmbeddingProvider for SynthEmbedding {
     async fn embed(&self, texts: &[String]) -> ecphoria_core::Result<Vec<Vec<f32>>> {
         if texts.len() == 1 {
-            if let Some(q) = self.slot.lock().unwrap().take() {
+            if let Ok(q) = QUERY_VECTOR.try_with(|q| q.clone()) {
                 return Ok(vec![q]);
             }
         }
@@ -668,7 +698,6 @@ fn config(args: &Args) -> CoreConfig {
 async fn open_engine(args: &Args, world: &Arc<World>) -> (EcphoriaEngine, Arc<SynthEmbedding>) {
     let emb = Arc::new(SynthEmbedding {
         world: world.clone(),
-        slot: Mutex::new(None),
     });
     let engine = EcphoriaEngine::new(config(args))
         .await
@@ -687,6 +716,7 @@ async fn phase_ingest(args: &Args, world: Arc<World>) {
     std::fs::create_dir_all(&args.dir).expect("dir");
     let t0 = Instant::now();
     let (engine, _emb) = open_engine(args, &world).await;
+    let engine = Arc::new(engine);
     kv(&format!(
         "phase=ingest open_ms={}",
         t0.elapsed().as_millis()
@@ -701,8 +731,18 @@ async fn phase_ingest(args: &Args, world: Arc<World>) {
     let mut next_report = 0.05;
     let mut last = (Instant::now(), 0u64);
     let mut d = 0u64;
+    // Saves of the vector index started in the background (--save-during-ingest-every).
+    let save_active = Arc::new(AtomicBool::new(false));
+    let saves_started = Arc::new(AtomicU64::new(0));
+    let save_ms: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(Vec::new()));
+    // (batch latency ms, overlapped a save)
+    let mut batch_lat: Vec<(f64, bool)> = Vec::new();
+    let mut since_save = 0u64;
     while d < docs {
         let end = (d + batch).min(docs);
+        let was_active = save_active.load(Ordering::SeqCst);
+        let started_before = saves_started.load(Ordering::SeqCst);
+        let t_batch = Instant::now();
         let items: Vec<DocumentBatchItem> = (d..end).map(|i| world.document(i)).collect();
         let n_items = items.len() as u64;
         let t_plan = Instant::now();
@@ -722,6 +762,12 @@ async fn phase_ingest(args: &Args, world: Arc<World>) {
             .await
             .expect("apply");
         apply_secs += t_apply.elapsed().as_secs_f64();
+        batch_lat.push((
+            t_batch.elapsed().as_secs_f64() * 1000.0,
+            was_active
+                || save_active.load(Ordering::SeqCst)
+                || saves_started.load(Ordering::SeqCst) != started_before,
+        ));
         let out = ecphoria_core::engine::DocumentBatchOutcome { results, errors };
         if !out.errors.is_empty() {
             eprintln!(
@@ -733,6 +779,27 @@ async fn phase_ingest(args: &Args, world: Arc<World>) {
         sections += out.results.iter().map(|r| r.chunks as u64).sum::<u64>();
         done_docs += n_items;
         d = end;
+        since_save += n_items;
+        if args.save_during_ingest_every > 0
+            && since_save >= args.save_during_ingest_every
+            && !save_active.swap(true, Ordering::SeqCst)
+        {
+            since_save = 0;
+            saves_started.fetch_add(1, Ordering::SeqCst);
+            let (engine, active, durations) =
+                (engine.clone(), save_active.clone(), save_ms.clone());
+            tokio::spawn(async move {
+                let t = Instant::now();
+                let saved = engine.persist_memory_index().await;
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                match saved {
+                    Ok(Some(_)) => durations.lock().unwrap().push(ms),
+                    Ok(None) => {}
+                    Err(e) => eprintln!("save during ingest failed: {e}"),
+                }
+                active.store(false, Ordering::SeqCst);
+            });
+        }
         if done_docs as f64 / docs as f64 >= next_report {
             let rate = (sections - last.1) as f64 / last.0.elapsed().as_secs_f64();
             kv(&format!(
@@ -745,6 +812,43 @@ async fn phase_ingest(args: &Args, world: Arc<World>) {
         }
     }
     let ingest_secs = start.elapsed().as_secs_f64();
+    // Let a save still running finish before the final one, and report on all of them.
+    while save_active.load(Ordering::SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    {
+        let mut d = save_ms.lock().unwrap().clone();
+        d.sort_by(|a, b| a.total_cmp(b));
+        kv(&format!(
+            "save_during_ingest every_docs={} saves={} save_ms_min={:.0} save_ms_median={:.0} save_ms_max={:.0}",
+            args.save_during_ingest_every,
+            d.len(),
+            pct(&d, 0.0),
+            pct(&d, 0.5),
+            pct(&d, 1.0),
+        ));
+        let lat = |f: &dyn Fn(&(f64, bool)) -> bool| {
+            let mut v: Vec<f64> = batch_lat.iter().filter(|b| f(b)).map(|b| b.0).collect();
+            v.sort_by(|a, b| a.total_cmp(b));
+            v
+        };
+        let (all, during, outside) = (lat(&|_| true), lat(&|b| b.1), lat(&|b| !b.1));
+        kv(&format!(
+            "ingest_batch_latency docs_per_batch={} batches={} p50_ms={:.0} p99_ms={:.0} max_ms={:.0} \
+             batches_overlapping_a_save={} max_ms_during_save={:.0} p50_ms_during_save={:.0} \
+             max_ms_outside_save={:.0} p50_ms_outside_save={:.0}",
+            batch,
+            all.len(),
+            pct(&all, 0.5),
+            pct(&all, 0.99),
+            pct(&all, 1.0),
+            during.len(),
+            pct(&during, 1.0),
+            pct(&during, 0.5),
+            pct(&outside, 1.0),
+            pct(&outside, 0.5),
+        ));
+    }
     let rss_after = proc_kb("VmRSS:");
     let hwm = proc_kb("VmHWM:");
     let t = Instant::now();
@@ -900,6 +1004,15 @@ fn exact_topk(world: &World, readers: &[Reader], queries: &[&Query]) -> Vec<Vec<
         .collect()
 }
 
+#[derive(Default)]
+struct WorkerOut {
+    lat: Vec<f64>,
+    empty: usize,
+    hits_total: usize,
+    all_hits: usize,
+    leaks: usize,
+}
+
 fn pct(sorted: &[f64], p: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0;
@@ -947,62 +1060,110 @@ async fn phase_search(args: &Args, world: Arc<World>) {
     let queries = make_queries(&world, &readers, args.queries);
     let scope = MemoryScope::tenant(TENANT);
     let k = 10usize;
+    let threads = args.threads.max(1);
+    let engine = Arc::new(engine);
+    let readers = Arc::new(readers);
+    let queries = Arc::new(queries);
+    let scope_arc = Arc::new(scope.clone());
+    let _ = &emb;
 
     let mut leaks = 0usize;
     let mut all_hits = 0usize;
-    for (ri, rd) in readers.iter().enumerate() {
-        let view = engine.acl_view(TENANT, &rd.principals);
-        let filters = DocumentFilters {
+    for ri in 0..readers.len() {
+        let rd = &readers[ri];
+        let filters = Arc::new(DocumentFilters {
             containers: rd.containers.clone(),
             ..Default::default()
-        };
+        });
+        let view = Arc::new(engine.acl_view(TENANT, &rd.principals));
+        let mine: Arc<Vec<usize>> = Arc::new(
+            queries
+                .iter()
+                .enumerate()
+                .filter(|(_, q)| q.reader == ri)
+                .map(|(i, _)| i)
+                .collect(),
+        );
         let before = ecphoria_core::memory::lexical::filtered_search_counters();
         let exact_before = engine.vector_search_counts().0;
-        let mut lat: Vec<f64> = Vec::new();
-        let mut empty = 0usize;
-        let mut hits_total = 0usize;
-        for q in queries.iter().filter(|q| q.reader == ri) {
-            *emb.slot.lock().unwrap() = Some(q.vector.clone());
-            let t = Instant::now();
-            let res = engine
-                .document_search(&scope, PROJECT, &q.text, k, &view, &filters)
-                .await
-                .expect("search");
-            lat.push(t.elapsed().as_secs_f64() * 1000.0);
-            *emb.slot.lock().unwrap() = None;
-            if res.hits.is_empty() {
-                empty += 1;
-            }
-            hits_total += res.hits.len();
-            for h in &res.hits {
-                all_hits += 1;
-                let d: u64 = h
-                    .path
-                    .rsplit('/')
-                    .next()
-                    .and_then(|x| x.parse().ok())
-                    .unwrap_or(u64::MAX);
-                if d >= world.docs() || !rd.visible_docs[d as usize] {
-                    leaks += 1;
-                    eprintln!("LEAK reader={} path={}", rd.name, h.path);
+        // `threads` workers take the class's queries round-robin and run them concurrently.
+        let wall = Instant::now();
+        let mut workers = Vec::new();
+        for w in 0..threads {
+            let (engine, world, readers, queries, mine, scope, view, filters) = (
+                engine.clone(),
+                world.clone(),
+                readers.clone(),
+                queries.clone(),
+                mine.clone(),
+                scope_arc.clone(),
+                view.clone(),
+                filters.clone(),
+            );
+            workers.push(tokio::spawn(async move {
+                let rd = &readers[ri];
+                let mut out = WorkerOut::default();
+                for qi in mine.iter().skip(w).step_by(threads) {
+                    let q = &queries[*qi];
+                    let t = Instant::now();
+                    let res = QUERY_VECTOR
+                        .scope(
+                            q.vector.clone(),
+                            engine.document_search(&scope, PROJECT, &q.text, k, &view, &filters),
+                        )
+                        .await
+                        .expect("search");
+                    out.lat.push(t.elapsed().as_secs_f64() * 1000.0);
+                    if res.hits.is_empty() {
+                        out.empty += 1;
+                    }
+                    out.hits_total += res.hits.len();
+                    for h in &res.hits {
+                        out.all_hits += 1;
+                        let d: u64 = h
+                            .path
+                            .rsplit('/')
+                            .next()
+                            .and_then(|x| x.parse().ok())
+                            .unwrap_or(u64::MAX);
+                        if d >= world.docs() || !rd.visible_docs[d as usize] {
+                            out.leaks += 1;
+                            eprintln!("LEAK reader={} path={}", rd.name, h.path);
+                        }
+                    }
                 }
-            }
+                out
+            }));
         }
+        let mut lat: Vec<f64> = Vec::new();
+        let (mut empty, mut hits_total) = (0usize, 0usize);
+        for w in workers {
+            let o = w.await.expect("worker");
+            lat.extend(o.lat);
+            empty += o.empty;
+            hits_total += o.hits_total;
+            all_hits += o.all_hits;
+            leaks += o.leaks;
+        }
+        let wall_s = wall.elapsed().as_secs_f64();
         let after = ecphoria_core::memory::lexical::filtered_search_counters();
         let exact_scans = engine.vector_search_counts().0 - exact_before;
+        let n = lat.len();
         lat.sort_by(|a, b| a.total_cmp(b));
         let searches = (after.0 - before.0).max(1);
         kv(&format!(
-            "latency reader={} profile={} queries={} p50_ms={:.1} p95_ms={:.1} p99_ms={:.1} \
+            "latency reader={} profile={} threads={threads} queries={} p50_ms={:.1} p95_ms={:.1} p99_ms={:.1} \
+             qps={:.1} wall_s={wall_s:.2} \
              mean_hits={:.1} empty_answers={empty} lexical_searches={} lexical_rows_examined_per_search={:.0} \
              lexical_ceiling_hits={} exact_scans={exact_scans}",
             rd.name,
             args.profile.as_str(),
-            lat.len(),
+            n,
             pct(&lat, 0.5),
             pct(&lat, 0.95),
             pct(&lat, 0.99),
-            hits_total as f64 / lat.len().max(1) as f64,
+            n as f64 / wall_s.max(1e-9),
+            hits_total as f64 / n.max(1) as f64,
             after.0 - before.0,
             (after.1 - before.1) as f64 / searches as f64,
             after.2 - before.2,

@@ -528,8 +528,13 @@ pub async fn document_prune(
 /// optional (absent: sections are stored without one, as this route always did), and the
 /// response keeps its original shape: the counts of that one document, flat.
 ///
-/// As for the batch route, the request states the audience and facets in full: no `acl` here is
-/// "unrestricted", and an unchanged re-ingest confirms without writing a version.
+/// This route has no way to state an audience or facets, so it is a **content-only update**: when
+/// the document already exists (active sections for that scope + project + path) the item carries
+/// the document's current `acl` and facets (read with `document_current_audience`), so a document
+/// restricted through `/documents/batch` or `/documents/acl` stays restricted with the same
+/// principals and keeps its source, container, title, ... when its content is re-ingested here. A
+/// document that does not exist yet is created unrestricted with no facets. An unchanged re-ingest
+/// confirms without writing a version.
 ///
 /// Chunking happens server-side deliberately: the removal sweep has to compare against what is
 /// already stored, so a client cannot do it correctly on its own.
@@ -572,12 +577,20 @@ pub async fn document_ingest(
         .map(str::trim)
         .unwrap_or_default()
         .to_string();
+    let (acl, facets) = match engine
+        .document_current_audience(&scope, &project, &req.path)
+        .await
+    {
+        Ok(Some(current)) => current,
+        Ok(None) => (None, DocumentFacetsIn::default()),
+        Err(e) => return memory_error(e),
+    };
     let item = DocumentBatchItem {
         path: req.path.clone(),
         content: req.content.clone(),
         valid_from: req.valid_from,
-        acl: None,
-        facets: DocumentFacetsIn::default(),
+        acl,
+        facets,
         metadata: req
             .metadata
             .clone()

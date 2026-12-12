@@ -319,6 +319,41 @@ impl EcphoriaEngine {
         Ok(found)
     }
 
+    /// The audience and facets a document currently carries, read from its active sections, or
+    /// `None` when the document does not exist (no active section for that scope + project +
+    /// path). Used by the content-only legacy route, which cannot state an audience itself and
+    /// must therefore keep the one the document has.
+    ///
+    /// Sections of one document share their ACL and facets (every write path sets them per
+    /// document), so the first section in ordinal order speaks for the document. No [`AclView`]
+    /// is involved: this is the writer's own re-ingest, not a read served to a caller.
+    pub async fn document_current_audience(
+        &self,
+        scope: &MemoryScope,
+        project: &str,
+        path: &str,
+    ) -> Result<Option<(Option<Vec<String>>, DocumentFacetsIn)>> {
+        if path_problem(path).is_some() {
+            return Ok(None);
+        }
+        let sections = self.document_sections(scope, project, path).await?;
+        let Some(first) = sections.first() else {
+            return Ok(None);
+        };
+        let facets = DocumentFacetsIn {
+            source: first.facets.source.clone(),
+            container: first.facets.container.clone(),
+            title: meta_str(first, "title"),
+            url: meta_str(first, "url"),
+            author: meta_str(first, "author"),
+            labels: labels_of(first),
+            mime: meta_str(first, "mime"),
+            lang: first.facets.lang.clone(),
+            modified_at: first.facets.modified_at,
+        };
+        Ok(Some((first.acl.clone(), facets)))
+    }
+
     // ── Batch ingest ─────────────────────────────────────────────────────────
 
     /// Decide what a batch of documents changes, **without writing anything**.

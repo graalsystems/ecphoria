@@ -46,3 +46,21 @@ Results (the per-category table) are teed to `/tmp/ecphoria-bench/results-<times
   `EXTRACTION_PROVIDER=claude-cli` (slower) for max quality.
 - Substring `recall@k` and token-`F1` under-count reworded-but-correct answers; the LLM-judge column
   is the leaderboard-comparable metric. See `docs/benchmarks-locomo.md`.
+
+## HTTP ingest throughput (`http_ingest.py`)
+
+`ops/bench/http_ingest.py` (Python 3, standard library only) measures `POST /api/v1/documents/batch`
+over HTTP: synthetic Markdown documents (deterministic in `--seed`), posted in batches from
+`--concurrency` workers. It prints documents/s, sections/s, per-request latency (p50, p95, max) and
+the error counts, and exits non-zero on any non-2xx answer or refused document.
+
+```bash
+export ECPHORIA_BENCH_KEY=...        # keeps the key out of `ps`; --key also works
+ops/bench/http_ingest.py --url http://node-0:8432 --url http://node-1:8432 --url http://node-2:8432 \
+    --tenant bench --project bench --docs 5000 --sections-per-doc 10 --docs-per-batch 100 \
+    --concurrency 8 --acl-share 0.7 --ca /path/to/ca.pem
+```
+
+Several `--url` values are used round-robin batch by batch (every node of a cluster: followers proxy
+writes to the leader). `--ca` is a PEM file trusted for https. The key needs the `writer` or `admin`
+role. Re-running with the same arguments re-sends the same documents (confirmed, not duplicated).

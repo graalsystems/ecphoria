@@ -430,3 +430,168 @@ fn the_hop_to_the_leader_waits_as_long_as_the_longest_deadline() {
     let t = crate::rest::routes::RequestTimeouts::from_config(&cfg);
     assert_eq!(t.longest(), Duration::from_secs(900));
 }
+
+// ── gRPC over the same certificate ───────────────────────────────────────────────────────────
+
+mod grpc_tls {
+    use super::*;
+    use crate::grpc::proto::{ecphoria_client::EcphoriaClient, HealthRequest};
+    use crate::tls::{SharedAcceptor, TlsPaths};
+    use tonic::transport::{Certificate, ClientTlsConfig, Endpoint};
+
+    /// A loopback port nobody holds right now.
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    async fn engine() -> Arc<EcphoriaEngine> {
+        let mut c = ecphoria_core::CoreConfig::default();
+        c.memory.episodic.db_path = ":memory:".into();
+        c.memory.state.db_path = ":memory:".into();
+        c.memory.cognition.db_path = ":memory:".into();
+        c.runtime.db_path = ":memory:".into();
+        Arc::new(EcphoriaEngine::new(c).await.unwrap())
+    }
+
+    /// `Ok(version)` of a Health call over TLS trusting only `ca` (name `localhost`).
+    async fn health_tls(port: u16, ca: &str) -> Result<String, String> {
+        let tls = ClientTlsConfig::new()
+            .ca_certificate(Certificate::from_pem(ca))
+            .domain_name("localhost");
+        let channel = Endpoint::from_shared(format!("https://127.0.0.1:{port}"))
+            .unwrap()
+            .tls_config(tls)
+            .unwrap()
+            .timeout(Duration::from_secs(5))
+            .connect_timeout(Duration::from_secs(5))
+            .connect()
+            .await
+            .map_err(|e| format!("connect: {e}"))?;
+        let r = EcphoriaClient::new(channel)
+            .health(HealthRequest {})
+            .await
+            .map_err(|e| format!("rpc: {e}"))?;
+        Ok(r.into_inner().status)
+    }
+
+    async fn health_plain(port: u16) -> Result<String, String> {
+        let channel = Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
+            .unwrap()
+            .timeout(Duration::from_secs(5))
+            .connect_timeout(Duration::from_secs(5))
+            .connect()
+            .await
+            .map_err(|e| format!("connect: {e}"))?;
+        let r = EcphoriaClient::new(channel)
+            .health(HealthRequest {})
+            .await
+            .map_err(|e| format!("rpc: {e}"))?;
+        Ok(r.into_inner().status)
+    }
+
+    #[tokio::test]
+    async fn the_grpc_port_serves_tls_and_refuses_clear_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let pem = self_signed(&["localhost"], false);
+        let (c, k) = write(dir.path(), &pem);
+        let port = free_port();
+        let mut cfg = config(Some((&c, &k)));
+        cfg.grpc_listen = format!("127.0.0.1:{port}");
+        // The whole gateway, so the wiring in `GatewayServer::start` is what is under test.
+        let server = start(cfg).await.unwrap();
+
+        let status = health_tls(port, &pem.cert).await.expect("TLS health");
+        assert!(!status.is_empty());
+        // A clear-text client gets nothing, with the same port.
+        assert!(health_plain(port).await.is_err(), "clear text was served");
+        // Another CA is not trusted.
+        let stranger = self_signed(&["localhost"], false);
+        assert!(health_tls(port, &stranger.cert).await.is_err());
+        // A TLS client that cannot speak h2 is refused at the handshake.
+        let mut cfg = crate::tls::client_config_trusting(pem.cert.as_bytes()).unwrap();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let name = tokio_rustls::rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let h1 = tokio_rustls::TlsConnector::from(Arc::new(cfg))
+            .connect(name, tcp)
+            .await;
+        assert!(h1.is_err(), "an http/1.1-only client completed a handshake");
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn without_gateway_tls_grpc_stays_plaintext() {
+        let port = free_port();
+        let mut cfg = config(None);
+        cfg.grpc_listen = format!("127.0.0.1:{port}");
+        let server = start(cfg).await.unwrap();
+        // Plain gRPC binds inside its task, so give it a moment.
+        let mut last = Err(String::new());
+        for _ in 0..50 {
+            last = health_plain(port).await;
+            if last.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(last.is_ok(), "{last:?}");
+        server.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_rotated_certificate_is_served_on_the_grpc_port_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = self_signed(&["localhost"], false);
+        let (c, k) = write(dir.path(), &first);
+        let paths = TlsPaths { cert: c, key: k };
+        let acceptor = SharedAcceptor::load(&paths).unwrap();
+        let port = free_port();
+        let handle = crate::grpc::service::start_grpc(
+            &format!("127.0.0.1:{port}"),
+            engine().await,
+            None,
+            None,
+            Some(acceptor.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(health_tls(port, &first.cert).await.is_ok());
+
+        // The HTTP side polls the files (`spawn_reload`, tested above) and calls `reload`; this
+        // is that call, so the gRPC acceptor is proven to follow the same swap.
+        let second = self_signed(&["localhost"], false);
+        std::fs::write(&paths.cert, &second.cert).unwrap();
+        std::fs::write(&paths.key, &second.key).unwrap();
+        acceptor.reload(&paths).unwrap();
+        assert!(health_tls(port, &second.cert).await.is_ok());
+        assert!(
+            health_tls(port, &first.cert).await.is_err(),
+            "the old certificate is still served"
+        );
+
+        // A broken pair is refused and the previous certificate stays.
+        std::fs::write(&paths.key, "not a key").unwrap();
+        assert!(acceptor.reload(&paths).is_err());
+        assert!(health_tls(port, &second.cert).await.is_ok());
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn an_unusable_certificate_is_a_startup_error_not_a_clear_text_grpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, k) = (dir.path().join("a.crt"), dir.path().join("a.key"));
+        std::fs::write(&c, "nope").unwrap();
+        std::fs::write(&k, "nope").unwrap();
+        let port = free_port();
+        let mut cfg = config(Some((&c, &k)));
+        cfg.grpc_listen = format!("127.0.0.1:{port}");
+        assert!(start(cfg).await.is_err());
+        assert!(health_plain(port).await.is_err());
+    }
+}

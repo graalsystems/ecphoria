@@ -577,3 +577,21 @@ it rebuilds at the next start), so each row above is its own ingest.
   one at a time); behaviour across a real cluster restart; ingest rate through the HTTP API and Raft
   (the harness drives the engine directly and Raft apply is row by row); `document_prune_plan`, which loads
   every chunk of a project, was not exercised at scale.
+
+## How to run the measurement tools
+
+No figures here: these are the commands, so a run can be reproduced and its output pasted above.
+
+- **Concurrent readers** (`kb_scale`, search phase): `--threads N` runs each reader class's queries
+  from N concurrent workers against one engine and prints p50/p95/p99 and `qps`, labelled
+  `threads=N`. `--threads 1` (default) is the sequential run.
+- **Pause of a periodic vector-index save** (`kb_scale`, ingest phase):
+  `--save-during-ingest-every <docs>` starts a save of the memory vector index in the background
+  every `<docs>` ingested documents (never two at once) and prints `save_during_ingest` (saves,
+  duration min/median/max) and `ingest_batch_latency` (p50/p99/max of the batch time, split into
+  batches that overlapped a save and those that did not).
+- **HTTP write throughput**: `ops/bench/http_ingest.py` (see `ops/bench/README.md`), several
+  `--url` for a cluster, `ECPHORIA_BENCH_KEY` for the key.
+- **Another corpus, a real embedding model** (`kb_eval`): `KB_ROOT`, `KB_INCLUDE`, `KB_EXCLUDE`,
+  `KB_GOLD`, `KB_LEXICAL_PROFILE`, `KB_LANGUAGES` and the `ECPHORIA_EMBEDDING__*` variables; it prints
+  lexical / vector / hybrid per category. See the header of `crates/ecphoria-core/examples/kb_eval.rs`.

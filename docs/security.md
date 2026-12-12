@@ -237,8 +237,9 @@ CI also runs `cargo-audit` (RUSTSEC advisories) and `cargo-deny` (license/ban po
 ## TLS on the HTTP port
 
 `gateway.tls.cert_path` / `key_path` make the REST/MCP/proxy port serve https only, with the
-certificate reloaded from disk when it changes. A half-configured pair refuses to start. gRPC (9432)
-and the Raft RPC identity are unchanged (see below). Operational detail: `docs/deployment.md`, "Gateway TLS".
+certificate reloaded from disk when it changes. A half-configured pair refuses to start. The gRPC
+port (9432) serves TLS with the same certificate and the same reload (ALPN `h2` only; a plaintext
+gRPC client is refused, no fallback). The Raft RPC identity is unchanged (see below). Operational detail: `docs/deployment.md`, "Gateway TLS".
 
 ## Cluster (Raft) security
 

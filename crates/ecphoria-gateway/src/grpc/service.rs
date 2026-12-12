@@ -743,15 +743,42 @@ pub async fn start_grpc(
     engine: Arc<EcphoriaEngine>,
     auth: Option<crate::auth::middleware::AuthState>,
     shard: Option<crate::cluster::shard_route::ShardRoutingState>,
+    tls: Option<crate::tls::SharedAcceptor>,
 ) -> Result<GrpcHandle, Box<dyn std::error::Error>> {
-    let parsed_addr = addr
+    let parsed_addr: std::net::SocketAddr = addr
         .parse()
         .map_err(|e| format!("invalid gRPC address: {e}"))?;
 
     let service = EcphoriaGrpcService::new(engine, auth, shard);
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
-    tracing::info!(%addr, "gRPC server listening");
+    if let Some(acceptor) = tls {
+        // TLS: accept ourselves so the handshake uses the shared (reloadable) certificate and
+        // `h2` only. Bound here, so a bind error is returned, not logged from a task.
+        let listener = tokio::net::TcpListener::bind(parsed_addr)
+            .await
+            .map_err(|e| format!("failed to bind gRPC {addr}: {e}"))?;
+        tracing::info!(%addr, tls = true, "gRPC server listening");
+        let incoming = crate::tls::grpc_incoming(listener, acceptor);
+        tokio::spawn(async move {
+            if let Err(e) = tonic::transport::Server::builder()
+                .add_service(
+                    proto::ecphoria_server::EcphoriaServer::new(service)
+                        .max_decoding_message_size(16 * 1024 * 1024),
+                )
+                .serve_with_incoming_shutdown(incoming, async {
+                    let _ = shutdown_rx.await;
+                    tracing::info!("gRPC server draining");
+                })
+                .await
+            {
+                tracing::error!(error = %e, "gRPC server error");
+            }
+        });
+        return Ok(GrpcHandle { shutdown_tx });
+    }
+
+    tracing::info!(%addr, tls = false, "gRPC server listening");
 
     tokio::spawn(async move {
         if let Err(e) = tonic::transport::Server::builder()

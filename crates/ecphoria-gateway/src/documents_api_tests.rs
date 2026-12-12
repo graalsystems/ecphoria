@@ -1064,51 +1064,112 @@ async fn the_legacy_route_without_a_project_stores_sections_without_one() {
     assert_eq!(b["rows"][0]["n"], 2, "{b}");
 }
 
-/// The batch route's rule for a document section: the request states the audience in full, so no
-/// `acl` is "unrestricted" and replaces a stored one. The legacy route is the same one-item batch
-/// and must not behave differently (neither widen less nor more than the batch route).
+/// The legacy route cannot state an audience, so it is a content-only update: an existing
+/// document keeps its ACL and facets, a new one is unrestricted with no facets.
 #[tokio::test]
-async fn the_legacy_route_applies_the_batch_routes_audience_rule() {
+async fn the_legacy_route_keeps_the_audience_and_facets_of_an_existing_document() {
     let f = fx().await;
-    batch(
-        &f.app,
-        vec![doc("c/1", MD, json!([A])), doc("c/2", MD, json!([A]))],
-    )
-    .await;
+    batch(&f.app, vec![doc("c/1", MD, json!([A]))]).await;
+    let a_only = || Some(json!([A]));
     assert!(search(&f.app, SERVICE, Some(json!([])), "zebra")
         .await
         .is_empty());
+    assert_eq!(
+        search(&f.app, SERVICE, a_only(), "zebra").await,
+        vec!["c/1"]
+    );
 
-    // c/2 through the batch route with no acl; c/1 through the legacy route with no acl.
-    let (_, b) = post(
-        &f.app,
-        "/batch",
-        WRITER,
-        json!({"project": "kb", "documents": [{"path": "c/2", "content": MD}]}),
-    )
-    .await;
-    let batch_result = b["results"][0].clone();
-    let (s, legacy_result) = legacy(
+    // (2) Unchanged re-ingest: confirmed, nothing written, audience untouched.
+    let (s, r) = legacy(
         &f,
         WRITER,
         json!({"path": "c/1", "content": MD, "project": "kb"}),
     )
     .await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(
+        (r["confirmed"].clone(), r["updated"].clone()),
+        (json!(2), json!(0))
+    );
+    assert!(search(&f.app, SERVICE, Some(json!([])), "zebra")
+        .await
+        .is_empty());
+
+    // (1) Changed content: the new version stays restricted to the same principals, same facets.
+    let changed = MD.replace("zebra quorum lease", "zebra quorum lease renewed");
+    let (s, r) = legacy(
+        &f,
+        WRITER,
+        json!({"path": "c/1", "content": changed, "project": "kb"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(r["superseded"], 1, "{r}");
+    assert!(search(&f.app, SERVICE, Some(json!([])), "renewed")
+        .await
+        .is_empty());
+    assert!(search(&f.app, SERVICE, Some(json!([B])), "renewed")
+        .await
+        .is_empty());
+    assert_eq!(
+        search(&f.app, SERVICE, a_only(), "renewed").await,
+        vec!["c/1"]
+    );
+    let (_, b) = post(
+        &f.app,
+        "/search",
+        SERVICE,
+        json!({"project": "kb", "query": "renewed", "k": 5, "principals": [A]}),
+    )
+    .await;
+    let h = &b["hits"][0];
+    assert_eq!(h["source"], "confluence", "{b}");
+    assert_eq!(h["container"], "ENG", "{b}");
+    assert_eq!(h["title"], "T c/1", "{b}");
+    assert_eq!(h["url"], "https://wiki/c/1", "{b}");
+    assert_eq!(h["modified_at"], "2026-11-30T10:00:00Z", "{b}");
+    // Facet filters still find it (lang facet kept too).
+    let (_, b) = post(
+        &f.app,
+        "/search",
+        SERVICE,
+        json!({"project": "kb", "query": "renewed", "k": 5, "principals": [A],
+               "filters": {"sources": ["confluence"], "langs": ["en"]}}),
+    )
+    .await;
+    assert!(!b["hits"].as_array().unwrap().is_empty(), "{b}");
+    // Stats: still one restricted document.
+    let (_, st) = call(
+        &f.app,
+        "GET",
+        "/api/v1/documents/stats?project=kb",
+        ADMIN,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st["restricted"], 1, "{st}");
+
+    // (3) A new document through the legacy route is unrestricted, without facets.
+    let (s, _) = legacy(
+        &f,
+        WRITER,
+        json!({"path": "c/2", "content": MD, "project": "kb"}),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
-    for k in [
-        "chunks",
-        "inserted",
-        "superseded",
-        "confirmed",
-        "updated",
-        "removed",
-    ] {
-        assert_eq!(batch_result[k], legacy_result[k], "{k}");
-    }
     assert_eq!(
         search(&f.app, SERVICE, Some(json!([])), "zebra").await,
-        vec!["c/1", "c/2"]
+        vec!["c/2"]
     );
+    let (_, b) = post(
+        &f.app,
+        "/search",
+        SERVICE,
+        json!({"project": "kb", "query": "zebra", "k": 5, "principals": []}),
+    )
+    .await;
+    assert_eq!(b["hits"][0]["source"], Value::Null, "{b}");
 }
 
 // ── MCP: search_documents, read_document, context_pack ──────────────────────────────────────

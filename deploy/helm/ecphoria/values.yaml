@@ -105,7 +105,8 @@ config:
     # at /etc/ecphoria/tls, probes switch to HTTPS and the peer URLs become https://. With no
     # `cluster.peer_http_ca_path` the nodes trust this same certificate when forwarding to the
     # leader, so ONE self-signed cert whose SANs cover every pod and Service name is enough.
-    # gRPC (9432) is not covered; use a mesh or NetworkPolicy for it.
+    # The gRPC port (9432) serves TLS with the same certificate (and reload): gRPC clients must use
+    # a TLS channel and trust it. The probes are HTTP(S) on 8432 and need no gRPC change.
     tls:
       existingSecret: ""
       certKey: tls.crt
