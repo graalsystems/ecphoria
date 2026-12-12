@@ -12,5 +12,10 @@ spec:
   endpoints:
     - port: http
       path: {{ .Values.serviceMonitor.path }}
+      {{- if .Values.config.gateway.tls.existingSecret }}
+      scheme: https
+      tlsConfig:
+        insecureSkipVerify: {{ .Values.serviceMonitor.tlsInsecureSkipVerify }}
+      {{- end }}
       interval: {{ .Values.serviceMonitor.interval }}
 {{- end }}

@@ -103,6 +103,61 @@ pub struct MemoryConfig {
     pub promotion: PromotionConfig,
     pub query_log: QueryLogConfig,
     pub governance: GovernanceConfig,
+    pub lexical: LexicalConfig,
+}
+
+/// Which lexical profile the keyword arm runs under.
+///
+/// ```toml
+/// [memory.lexical]
+/// profile = "multilingual"      # "default" (English, Porter) | "multilingual"
+/// languages = ["fr", "en"]      # languages a query is tried in (multilingual only)
+/// default_language = ""         # language of a row with no `doc_lang`; "" = try every language
+/// ```
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct LexicalConfig {
+    /// `default` keeps the English-only FTS5 `porter` index; `multilingual` indexes unstemmed,
+    /// accent-folded tokens and stems at query time and in the second stage (Snowball).
+    pub profile: crate::memory::lexical_ml::LexicalProfile,
+    /// Languages (ISO 639-1) a query is expanded and matched in. Default `["fr", "en"]`.
+    #[serde(deserialize_with = "de_string_or_seq")]
+    pub languages: Vec<String>,
+    /// Language of a row without a `doc_lang` facet. Empty (default): the row is scored under each
+    /// configured language and keeps its best score. A code: that language. `none`: exact terms
+    /// only (no stemming).
+    pub default_language: String,
+}
+
+/// Accepts a TOML array or a comma-separated string (what an environment variable carries).
+fn de_string_or_seq<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Either {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match Either::deserialize(deserializer)? {
+        Either::One(s) => s
+            .split(',')
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty())
+            .collect(),
+        Either::Many(v) => v,
+    })
+}
+
+impl Default for LexicalConfig {
+    fn default() -> Self {
+        Self {
+            profile: Default::default(),
+            languages: vec!["fr".into(), "en".into()],
+            default_language: String::new(),
+        }
+    }
 }
 
 /// What a tenant is allowed to write — attribution and fact shape.
@@ -622,6 +677,14 @@ impl TenantContext {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lexical_languages_accept_array_or_comma_string() {
+        let a: LexicalConfig = serde_json::from_str(r#"{"languages":["fr","de"]}"#).unwrap();
+        assert_eq!(a.languages, vec!["fr", "de"]);
+        let b: LexicalConfig = serde_json::from_str(r#"{"languages":"fr, en,"}"#).unwrap();
+        assert_eq!(b.languages, vec!["fr", "en"]);
+    }
+
     use super::*;
 
     #[test]

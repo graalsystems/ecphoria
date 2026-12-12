@@ -35,6 +35,7 @@ async fn single_node(engine: Arc<EcphoriaEngine>) -> ClusterCoordinator {
         shard_index: 0,
         shard_base_urls: String::new(),
         peer_http: String::new(),
+        peer_http_ca_path: String::new(),
     };
     let mut coord = ClusterCoordinator::new(config);
     coord.start_raft(engine).await.unwrap();

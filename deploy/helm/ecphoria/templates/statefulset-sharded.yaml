@@ -87,7 +87,7 @@ spec:
             - name: ECPHORIA_CLUSTER__SHARD_INDEX
               value: "{{ $shard }}"
             - name: ECPHORIA_CLUSTER__SHARD_BASE_URLS
-              value: "{{- range $i := until (int $root.Values.sharding.shards) }}{{ if $i }},{{ end }}http://{{ include "ecphoria.fullname" $root }}-shard-{{ $i }}-headless.{{ $root.Release.Namespace }}.svc.cluster.local:8432{{- end }}"
+              value: "{{- range $i := until (int $root.Values.sharding.shards) }}{{ if $i }},{{ end }}{{ if $root.Values.config.gateway.tls.existingSecret }}https{{ else }}http{{ end }}://{{ include "ecphoria.fullname" $root }}-shard-{{ $i }}-headless.{{ $root.Release.Namespace }}.svc.cluster.local:8432{{- end }}"
             {{- if gt (int $root.Values.config.memory.cognition.retrievalScanCap) 0 }}
             - name: ECPHORIA_MEMORY__COGNITION__RETRIEVAL_SCAN_CAP
               value: {{ $root.Values.config.memory.cognition.retrievalScanCap | quote }}
@@ -116,6 +116,39 @@ spec:
             - name: ECPHORIA_MEMORY__GOVERNANCE__TENANTS__{{ $tenant | upper }}__FACT_VALIDATION
               value: {{ $rules.factValidation | quote }}
             {{- end }}
+            {{- end }}
+            # Lexical profile (see docs/deployment.md, "Multilingual search")
+            - name: ECPHORIA_MEMORY__LEXICAL__PROFILE
+              value: {{ $root.Values.config.memory.lexical.profile | quote }}
+            - name: ECPHORIA_MEMORY__LEXICAL__LANGUAGES
+              value: {{ join "," $root.Values.config.memory.lexical.languages | quote }}
+            {{- with $root.Values.config.memory.lexical.defaultLanguage }}
+            - name: ECPHORIA_MEMORY__LEXICAL__DEFAULT_LANGUAGE
+              value: {{ . | quote }}
+            {{- end }}
+            # Written explicitly under /data: a relative default would land on the read-only root.
+            - name: ECPHORIA_MEMORY__COGNITION__DB_PATH
+              value: {{ $root.Values.config.memory.cognition.dbPath | quote }}
+            - name: ECPHORIA_GATEWAY__REQUEST_TIMEOUT_SECS
+              value: {{ $root.Values.config.gateway.requestTimeoutSecs | quote }}
+            - name: ECPHORIA_GATEWAY__DOCUMENTS_TIMEOUT_SECS
+              value: {{ $root.Values.config.gateway.documentsTimeoutSecs | quote }}
+            {{- with $root.Values.config.gateway.tls.existingSecret }}
+            # Gateway TLS: one cert + key mounted from the Secret; both or neither.
+            - name: ECPHORIA_GATEWAY__TLS__CERT_PATH
+              value: "/etc/ecphoria/tls/{{ $root.Values.config.gateway.tls.certKey }}"
+            - name: ECPHORIA_GATEWAY__TLS__KEY_PATH
+              value: "/etc/ecphoria/tls/{{ $root.Values.config.gateway.tls.keyKey }}"
+            {{- end }}
+            - name: ECPHORIA_EMBEDDING__DIMENSION
+              value: {{ $root.Values.config.embedding.dimension | quote }}
+            {{- with $root.Values.config.embedding.queryPrefix }}
+            - name: ECPHORIA_EMBEDDING__QUERY_PREFIX
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with $root.Values.config.embedding.documentPrefix }}
+            - name: ECPHORIA_EMBEDDING__DOCUMENT_PREFIX
+              value: {{ . | quote }}
             {{- end }}
             - name: ECPHORIA_EMBEDDING__PROVIDER
               value: {{ $root.Values.config.embedding.provider | quote }}
@@ -169,7 +202,7 @@ spec:
               PEER_HTTP=""
               for i in $(seq 0 $(({{ $root.Values.sharding.replicasPerShard }} - 1))); do
                 PID=$((i + 1))
-                HURL="http://{{ include "ecphoria.fullname" $root }}-shard-{{ $shard }}-${i}.{{ include "ecphoria.fullname" $root }}-shard-{{ $shard }}-headless.{{ $root.Release.Namespace }}.svc.cluster.local:{{ $root.Values.service.httpPort }}"
+                HURL="{{ if $root.Values.config.gateway.tls.existingSecret }}https{{ else }}http{{ end }}://{{ include "ecphoria.fullname" $root }}-shard-{{ $shard }}-${i}.{{ include "ecphoria.fullname" $root }}-shard-{{ $shard }}-headless.{{ $root.Release.Namespace }}.svc.cluster.local:{{ $root.Values.service.httpPort }}"
                 if [ -z "$PEER_HTTP" ]; then PEER_HTTP="${PID}@${HURL}"; else PEER_HTTP="$PEER_HTTP,${PID}@${HURL}"; fi
               done
               export ECPHORIA_CLUSTER__PEER_HTTP=$PEER_HTTP
@@ -177,11 +210,19 @@ spec:
               exec ecphoria-server
           {{- with $root.Values.probes.liveness }}
           livenessProbe:
-            {{- toYaml . | nindent 12 }}
+            {{- $probe := deepCopy . }}
+            {{- if $root.Values.config.gateway.tls.existingSecret }}
+            {{- $_ := set $probe.httpGet "scheme" "HTTPS" }}
+            {{- end }}
+            {{- toYaml $probe | nindent 12 }}
           {{- end }}
           {{- with $root.Values.probes.readiness }}
           readinessProbe:
-            {{- toYaml . | nindent 12 }}
+            {{- $probe := deepCopy . }}
+            {{- if $root.Values.config.gateway.tls.existingSecret }}
+            {{- $_ := set $probe.httpGet "scheme" "HTTPS" }}
+            {{- end }}
+            {{- toYaml $probe | nindent 12 }}
           {{- end }}
           resources:
             {{- toYaml $root.Values.resources | nindent 12 }}
@@ -191,10 +232,20 @@ spec:
             # Writable /tmp for backup staging — required by readOnlyRootFilesystem.
             - name: tmp
               mountPath: /tmp
+            {{- if $root.Values.config.gateway.tls.existingSecret }}
+            - name: gateway-tls
+              mountPath: /etc/ecphoria/tls
+              readOnly: true
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir:
             sizeLimit: {{ $root.Values.tmpVolume.sizeLimit | default "1Gi" }}
+        {{- if $root.Values.config.gateway.tls.existingSecret }}
+        - name: gateway-tls
+          secret:
+            secretName: {{ $root.Values.config.gateway.tls.existingSecret | quote }}
+        {{- end }}
   {{- if $root.Values.persistence.enabled }}
   volumeClaimTemplates:
     - metadata:

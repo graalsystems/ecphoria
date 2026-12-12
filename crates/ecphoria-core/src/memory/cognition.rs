@@ -3180,6 +3180,62 @@ impl MemoryStore {
             .collect())
     }
 
+    /// One page of active memories across all scopes in `(created_at, id)` order, strictly after
+    /// `after`, plus the cursor of the next page (`None` once the end was reached).
+    ///
+    /// Keyset pagination over a key that never changes (`created_at` is immutable), so re-writing
+    /// a page — what a re-embedding does — cannot move the rows behind the cursor. The previous
+    /// `LIMIT` on `updated_at` order re-read the same head of the corpus on every call.
+    pub async fn all_active_after(
+        &self,
+        after: Option<&super::episodic::EventCursor>,
+        limit: usize,
+    ) -> crate::Result<(Vec<Memory>, Option<super::episodic::EventCursor>)> {
+        let limit = limit.max(1);
+        let db = self.read_conn();
+        let mut sql = format!(
+            "SELECT {}, epoch_us(created_at) FROM memories WHERE state = 'active'",
+            Self::SELECT_COLS
+        );
+        let mut params: Vec<Box<dyn duckdb::ToSql>> = Vec::new();
+        if let Some(c) = after {
+            sql.push_str(
+                " AND (epoch_us(created_at) > ? OR (epoch_us(created_at) = ? AND id > ?))",
+            );
+            params.push(Box::new(c.ts_micros));
+            params.push(Box::new(c.ts_micros));
+            params.push(Box::new(c.id.clone()));
+        }
+        sql.push_str(" ORDER BY created_at ASC, id ASC LIMIT ?");
+        params.push(Box::new(limit as i64));
+        let mut stmt = db
+            .prepare(&sql)
+            .map_err(|e| crate::Error::Query(e.to_string()))?;
+        let refs: Vec<&dyn duckdb::ToSql> = params.iter().map(|b| b.as_ref()).collect();
+        let rows = stmt
+            .query_map(refs.as_slice(), |row| {
+                let key = super::episodic::EventCursor {
+                    ts_micros: row.get(Self::EMBEDDING_COL)?,
+                    id: row.get(0)?,
+                };
+                Ok((key, Self::parse_memory(row)))
+            })
+            .map_err(|e| crate::Error::Query(e.to_string()))?;
+        let mut out = Vec::new();
+        let mut last = None;
+        let mut read = 0usize;
+        for row in rows {
+            let (key, parsed) = row.map_err(|e| crate::Error::Query(e.to_string()))?;
+            if let Ok((m, set)) = parsed {
+                out.push(self.hydrate(m, set));
+            }
+            last = Some(key);
+            read += 1;
+        }
+        let next = if read >= limit { last } else { None };
+        Ok((out, next))
+    }
+
     /// Load just the persisted embedding for a memory id (None if absent/null). Used to preserve
     /// an existing vector when re-materializing a memory that wasn't re-embedded.
     pub async fn get_embedding(&self, id: Uuid) -> crate::Result<Option<Vec<f32>>> {

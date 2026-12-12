@@ -68,6 +68,12 @@ impl ClusterCoordinator {
             .collect()
     }
 
+    /// `cluster.peer_http_ca_path`: extra root CA for `https://` peer URLs (`None` when unset).
+    pub fn peer_http_ca_path(&self) -> Option<String> {
+        let p = self.config.peer_http_ca_path.trim();
+        (!p.is_empty()).then(|| p.to_string())
+    }
+
     /// `node_id` → HTTP base URL for each peer, parsed from `cluster.peer_http`
     /// (`1@http://host:8432,2@...`). Entries that are malformed are skipped with a warning rather
     /// than failing startup: a typo in one peer should degrade that one hop, not the node.

@@ -194,6 +194,11 @@ helm install ecphoria deploy/helm/ecphoria/ -f values-production.yaml
 | `image.repository` | `ghcr.io/graalsystems/ecphoria` | Docker image |
 | `image.tag` | `latest` | Image tag |
 | `config.cluster.enabled` | `true` | Enable Raft consensus |
+| `config.memory.lexical.profile` / `languages` / `defaultLanguage` | `default` / `[fr, en]` / `""` | [Lexical profile](#multilingual-search) |
+| `config.memory.cognition.dbPath` | `/data/memories.duckdb` | Explicit, so the cognition store never resolves against the read-only root |
+| `config.embedding.dimension` / `queryPrefix` / `documentPrefix` | `768` / `""` / `""` | Embedding vector size and prefixes (`ECPHORIA_EMBEDDING__*`) |
+| `config.gateway.tls.existingSecret` | `""` | Secret with `tls.crt` + `tls.key`: [Gateway TLS](#gateway-tls) |
+| `config.gateway.requestTimeoutSecs` / `documentsTimeoutSecs` | `30` / `300` | HTTP deadlines |
 | `config.gateway.authEnabled` | `false` | Enable API key auth |
 | `config.gateway.apiKeys` | `[]` | List of valid API keys |
 | `config.gateway.mcpEnabled` | `true` | Enable the MCP server |
@@ -266,6 +271,9 @@ All optional; empty / `0` / `false` means "off / use default". Comma-separated l
 | `gateway.oidc.jwks_uri` | `ECPHORIA_GATEWAY__OIDC__JWKS_URI` | | JWKS URI (defaults to `<issuer>/.well-known/jwks.json` if empty) |
 | `gateway.oidc.audience` | `ECPHORIA_GATEWAY__OIDC__AUDIENCE` | | Expected `aud` claim |
 | `gateway.oidc.role_claim` | `ECPHORIA_GATEWAY__OIDC__ROLE_CLAIM` | `roles` | JWT claim carrying RBAC roles |
+| `gateway.tls.cert_path` / `key_path` | `ECPHORIA_GATEWAY__TLS__CERT_PATH` / `..__KEY_PATH` | | PEM cert+key: the HTTP port (8432: REST, MCP, proxy, `/health`, `/metrics`, Raft RPC routes) then serves **https only**; a plain-http client is refused. Both or neither: one without the other refuses to start. See [Gateway TLS](#gateway-tls) |
+| `gateway.request_timeout_secs` | `ECPHORIA_GATEWAY__REQUEST_TIMEOUT_SECS` | `30` | HTTP request deadline. A hit answers `504` with `{"error":{"code":"REQUEST_TIMEOUT"}}`; retrying is safe |
+| `gateway.documents_timeout_secs` | `ECPHORIA_GATEWAY__DOCUMENTS_TIMEOUT_SECS` | `300` | Deadline for document **writes** (`POST /api/v1/documents`, `/batch`, `/acl`, `/expire`, `/prune`); `0` = the default (`300`). A re-sent batch is idempotent (unchanged sections are confirmed, not duplicated). In a cluster, a follower forwarding a write to the leader waits as long as the longer of the two deadlines |
 | `gateway.pg_tls.cert_path` / `key_path` | `ECPHORIA_GATEWAY__PG_TLS__CERT_PATH` / `..__KEY_PATH` | | PEM cert+key enabling TLS on the PG-wire listener (encrypts the password = API key in transit) |
 
 ### Storage
@@ -358,9 +366,107 @@ than slowing the search. See `docs/benchmarks-kb.md` for the queries worth runni
 | `embedding.provider` | `ECPHORIA_EMBEDDING__PROVIDER` | `none` | `ollama` \| `openai` \| `local` (in-process ONNX, build `--features embed-local`) \| `none`. The shipped `ecphoria.toml` sets `ollama`; the built-in default (no config file) is `none` |
 | `embedding.model` | `ECPHORIA_EMBEDDING__MODEL` | `nomic-embed-text` | Model name |
 | `embedding.dimension` | `ECPHORIA_EMBEDDING__DIMENSION` | `768` | Vector dimension |
+| `embedding.query_prefix` / `document_prefix` | `ECPHORIA_EMBEDDING__QUERY_PREFIX` / `..__DOCUMENT_PREFIX` | derived | Text prepended before embedding a query / a stored passage. Unset = derived from the model name (e5 → `query: ` / `passage: `, nomic → `search_query: ` / `search_document: `); `""` = none |
 | `embedding.batch_size` | `ECPHORIA_EMBEDDING__BATCH_SIZE` | `64` | Max texts per embedding API call |
 | `embedding.ollama_url` | `ECPHORIA_EMBEDDING__OLLAMA_URL` | `http://localhost:11434` | Ollama server URL |
 | `embedding.openai_api_key` | `ECPHORIA_EMBEDDING__OPENAI_API_KEY` | | OpenAI API key |
+
+### Multilingual search
+
+The lexical arm (BM25 over an FTS5 candidate index) has two profiles, `memory.lexical.profile`
+(`ECPHORIA_MEMORY__LEXICAL__PROFILE`):
+
+| | `default` | `multilingual` |
+|--|--|--|
+| FTS5 tokenizer | `porter unicode61 tokenchars '-_.'` (English stemming) | `unicode61 remove_diacritics 2 tokenchars '-_.'` (no stemming at index time) |
+| Query | exact terms | exact terms OR'd with a prefix on the stem (`factur*`) |
+| Second stage | English-minded scoring | per-language Snowball stem + stop words, accents folded identically to the tokenizer |
+| Cost | none | a wider candidate set (prefix) which stage two narrows again |
+
+```toml
+[memory.lexical]
+profile = "multilingual"
+languages = ["fr", "en"]      # env: ECPHORIA_MEMORY__LEXICAL__LANGUAGES=fr,en
+default_language = ""         # language of a row with no `doc_lang` facet
+```
+
+- A row is read in its `doc_lang` facet when it has one, else in `default_language`. With the empty
+  default a row without a label is scored under **each** configured language and keeps its best
+  score (max, never a sum). `"fr"` fixes one language; `"none"` disables stemming for unlabelled rows.
+- Identifiers (anything with a digit, an inner `-_.`, or mixed case such as `ECPHORIA_X`) are never
+  stemmed or prefixed: `PROJ-1234` finds `PROJ-1234`, not `PROJ-12345`.
+- Stems shorter than three characters fall back to the surface form, and prefix expansion needs four,
+  so `art` does not fan out to every word beginning with it.
+- False friends: a stem is compared only with stems from the **same language's** stemmer, so a French
+  `pain` is never stemmed by the English rules. True cognates (`signé`/`signed` share the stem `sign`)
+  can still meet; the exact spelling ranks first.
+- English text keeps working under `multilingual` (`en` is in the default `languages`).
+- Not covered: languages outside `languages`; CJK (the tokenizer has no segmenter); the `default`
+  profile's stage two is unchanged from before (a known English-stemmer mismatch, e.g. "slowly").
+
+**Punctuation at the edge of a word.** In both profiles `.`, `-` and `_` are token characters only
+*inside* a token. `facture.` at the end of a sentence, `(contrat`, `-fin` index as `facture`,
+`contrat`, `fin`; `v1.2.3`, `PROJ-1234`, `a_b` are untouched. The query side and the second stage
+apply the same rule.
+
+**Upgrade note.** The lexical index is advisory and is rebuilt from the memory store on every boot.
+This version changes the index layout (edge punctuation, profile marker), so the **first boot after
+upgrading rebuilds it** (a profile change does the same). The cost scales with the corpus, and
+search answers from the rebuilt index only when it is done. Nothing is lost; no action is needed
+beyond waiting for `/ready`.
+
+#### Multilingual embeddings
+
+The lexical profile does not make the *vector* arm multilingual; the embedding model does. For
+French and English together use a multilingual model such as `multilingual-e5-*`:
+
+```toml
+[embedding]
+provider = "openai_compatible"      # or "ollama" / "local"
+model = "multilingual-e5-small"
+dimension = 384                     # must match the model; changing it means re-embedding
+# query_prefix / document_prefix are derived from an e5 model name: "query: " and "passage: ".
+```
+
+The dimension is fixed in the vector index: after changing model or dimension run
+`POST /api/v1/admin/memory/reembed` (below). In the chart set `config.embedding.model`, `dimension`
+and, for a model the server does not recognise, `queryPrefix` / `documentPrefix`.
+The prefix behaviour is tested against a recording fake server. **No multilingual model was run**
+for this documentation, so no retrieval-quality figure is claimed.
+
+#### Re-embedding
+
+`POST /api/v1/admin/memory/reembed` pages with a keyset cursor: send `{"limit": N}` (default 1000)
+and repeat with the returned `next_cursor` until `complete` is `true`. (The earlier version replayed
+the same head of the table on every call.) `ecphoria memory reembed` loops for you. An invalid cursor
+is a `400 INVALID_CURSOR`.
+
+### Gateway TLS
+
+```toml
+[gateway.tls]
+cert_path = "/etc/ecphoria/tls/tls.crt"
+key_path  = "/etc/ecphoria/tls/tls.key"
+```
+
+- The HTTP port serves TLS 1.2/1.3 (ALPN `h2`, `http/1.1`) with the same rustls stack as PG-wire TLS.
+  Plain http to that port is refused; `/health` and `/ready` are served over https, so probes need
+  `scheme: HTTPS` (the chart does this).
+- Both paths or neither. A missing, unreadable or mismatched pair **refuses to start** rather than
+  fall back to clear text.
+- The cert/key files are polled every 30 s; a renewed pair is picked up without a restart and a broken
+  pair keeps the previous certificate. Graceful shutdown drains for up to 10 s.
+- **Not covered:** gRPC (9432) stays plaintext (use a mesh or NetworkPolicy), and the Raft RPC
+  transport shares the HTTP port and so is encrypted, but peer identity is still the shared
+  `cluster.secret`, not a client certificate.
+- **Leader forwarding over TLS:** set `cluster.peer_http` entries to `https://…`. The follower trusts
+  `cluster.peer_http_ca_path` if set, else the node's own `gateway.tls.cert_path` (a certificate
+  that is its own root, with SANs naming every pod, is accepted even though it is a CA). The chart
+  does this when `config.gateway.tls.existingSecret` is set.
+- Chart: `config.gateway.tls.existingSecret` (keys `tls.crt` / `tls.key`, overridable with
+  `certKey` / `keyKey`). The CronJob backup then uses `curl --cacert` on the mounted cert and the
+  ServiceMonitor scrapes over https (`serviceMonitor.tlsInsecureSkipVerify` for a private CA).
+  The chart was not rendered here (no `helm` binary); the CI `helm` job renders it.
 
 ### Query
 
@@ -424,6 +530,7 @@ alert on, a timer has a log line.
 | `cluster.listen` | `ECPHORIA_CLUSTER__LISTEN` | `0.0.0.0:9433` | Raft RPC listen address |
 | `cluster.peers` | `ECPHORIA_CLUSTER__PEERS` | `[]` | Comma-separated peer addresses |
 | `cluster.peer_http` | `ECPHORIA_CLUSTER__PEER_HTTP` | `""` | `id@base-url` of each peer's **HTTP** gateway. With it, a follower forwards a write to the leader and returns its answer, so an ordinary client behind a Service just works. Without it, a follower answers `307` naming the leader by id and **with no `Location`** — which no HTTP client can follow, so (N-1)/N of writes fail unless the client implements leader discovery. The Helm chart sets it |
+| `cluster.peer_http_ca_path` | `ECPHORIA_CLUSTER__PEER_HTTP_CA_PATH` | `""` | PEM bundle trusted when forwarding to an `https://` peer. Empty and gateway TLS on: the node trusts `gateway.tls.cert_path` itself, so ONE self-signed certificate mounted on every pod is enough. Read once at startup (a rotated CA needs a restart; the server certificate itself reloads) |
 
 ## Sharded operations (multi-Raft)
 

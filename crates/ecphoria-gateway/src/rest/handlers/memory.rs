@@ -959,11 +959,13 @@ pub async fn memory_resolve_contradiction(
 /// Re-embed active memories with the currently-configured provider (admin).
 ///
 /// Run after switching embedding model/dimension so existing memories are searchable under the new
-/// vectors. Recomputes up to `limit` memories' vectors (oldest-updated first, so repeated calls page
-/// forward through the corpus) and re-indexes them. In cluster mode the leader computes the fresh
-/// vectors and replicates the rows via Raft so every node re-indexes identically.
+/// vectors. **Paged**: one call re-embeds one page of `limit` memories in `(created_at, id)` order
+/// strictly after `cursor`, and answers `next_cursor` (null and `complete: true` once the corpus
+/// has been walked); post the cursor back until `complete`. The cursor moves past memories whose
+/// embedding failed, so a walk always ends. In cluster mode the leader computes the fresh vectors
+/// and replicates the rows via Raft so every node re-indexes identically.
 ///
-/// POST /api/v1/admin/memory/reembed  { "limit": 1000 }
+/// POST /api/v1/admin/memory/reembed  { "limit": 1000, "cursor": "<next_cursor>" }
 pub async fn memory_reembed(
     State(engine): State<Arc<EcphoriaEngine>>,
     cluster: Option<
@@ -972,10 +974,19 @@ pub async fn memory_reembed(
     Json(req): Json<MemoryReembedRequest>,
 ) -> Response {
     metrics::counter!("ecphoria_rest_requests_total", "endpoint" => "memory_reembed").increment(1);
-    let limit = req.limit.unwrap_or(1000);
+    let limit = req.limit.unwrap_or(1000).clamp(1, 10_000);
+    let after = match req
+        .cursor
+        .as_deref()
+        .map(str::parse::<ecphoria_core::EventCursor>)
+    {
+        None => None,
+        Some(Ok(c)) => Some(c),
+        Some(Err(e)) => return api_error(StatusCode::BAD_REQUEST, "INVALID_CURSOR", e.to_string()),
+    };
 
-    let rows = match engine.memory_reembed_plan(limit).await {
-        Ok(rows) => rows,
+    let page = match engine.memory_reembed_page(after.as_ref(), limit).await {
+        Ok(p) => p,
         Err(e) => {
             return api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -984,24 +995,33 @@ pub async fn memory_reembed(
             )
         }
     };
-    let reembedded = rows.len();
+    let reembedded = page.rows.len();
+    let answer = serde_json::json!({
+        "reembedded": reembedded,
+        "scanned": page.scanned,
+        "page_size": limit,
+        "complete": page.next.is_none(),
+        "next_cursor": page.next.as_ref().map(ToString::to_string),
+    });
     if reembedded == 0 {
-        return api_ok(serde_json::json!({ "reembedded": 0 }));
+        return api_ok(answer);
     }
 
     if let Some(Extension(coord)) = cluster {
         return match coord
             .read()
             .await
-            .client_write(ecphoria_cluster::raft::types::AppRequest::MemoryUpsert { rows })
+            .client_write(ecphoria_cluster::raft::types::AppRequest::MemoryUpsert {
+                rows: page.rows,
+            })
             .await
         {
-            Ok(_) => api_ok(serde_json::json!({ "reembedded": reembedded })),
+            Ok(_) => api_ok(answer),
             Err(e) => cluster_write_error(e),
         };
     }
-    match engine.memory_apply_rows(rows).await {
-        Ok(_) => api_ok(serde_json::json!({ "reembedded": reembedded })),
+    match engine.memory_apply_rows(page.rows).await {
+        Ok(_) => api_ok(answer),
         Err(e) => memory_error(e),
     }
 }

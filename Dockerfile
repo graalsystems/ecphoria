@@ -48,6 +48,11 @@ ENV ECPHORIA_STORAGE__DATA_DIR=/data
 ENV ECPHORIA_MEMORY__EPISODIC__DB_PATH=/data/episodic.duckdb
 ENV ECPHORIA_MEMORY__STATE__DB_PATH=/data/state.db
 ENV ECPHORIA_MEMORY__SEMANTIC__INDEX_DIR=/data/vectors
+# Cognition store (memories, and the lexical index beside it as memories.duckdb.fts.sqlite) and the
+# Raft log: named explicitly. Their defaults are relative (`./data/...`) and only land on the volume
+# because this image sets no WORKDIR; the day one is added they would resolve against a read-only root.
+ENV ECPHORIA_MEMORY__COGNITION__DB_PATH=/data/memories.duckdb
+ENV ECPHORIA_CLUSTER__DATA_DIR=/data/raft
 ENV ECPHORIA_RUNTIME__DB_PATH=/data/runs.db
 
 # Which build this is, readable from `docker inspect` — the two images are otherwise identical in

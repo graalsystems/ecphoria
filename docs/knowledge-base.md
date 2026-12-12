@@ -47,6 +47,13 @@ docker run -d --name ecphoria -p 5432:5432 -p 8432:8432 -v ecphoria-data:/data \
   ghcr.io/graalsystems/ecphoria:latest
 ```
 
+### French or mixed-language corpora
+
+Set `[memory.lexical] profile = "multilingual"` for plural/feminine/verb-form matching and accent
+folding in French, and use a multilingual embedding model (e5, with the `query: ` / `passage: `
+prefixes the server derives from the model name). Details and limits: `docs/deployment.md`, "Multilingual
+search". Not measured on a real multilingual corpus or model here.
+
 ### Configuration that matters for this workload
 
 ```toml

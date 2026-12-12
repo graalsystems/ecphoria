@@ -11,6 +11,7 @@ pub mod mcp;
 pub mod pg_wire;
 pub mod rest;
 pub mod server;
+pub mod tls;
 
 pub use error::{Error, Result};
 pub use server::GatewayServer;
@@ -19,3 +20,5 @@ pub use server::GatewayServer;
 mod acl_leak_tests;
 #[cfg(test)]
 mod documents_api_tests;
+#[cfg(test)]
+mod tls_tests;

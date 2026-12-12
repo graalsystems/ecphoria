@@ -29,7 +29,12 @@ struct Fx {
 }
 
 async fn fx() -> Fx {
+    fx_with(|_| {}).await
+}
+
+async fn fx_with(tweak: impl FnOnce(&mut ecphoria_core::CoreConfig)) -> Fx {
     let mut c = ecphoria_core::CoreConfig::default();
+    tweak(&mut c);
     c.memory.episodic.db_path = ":memory:".into();
     c.memory.state.db_path = ":memory:".into();
     c.memory.cognition.db_path = ":memory:".into();
@@ -1246,4 +1251,233 @@ async fn mcp_role_by_tool_matrix() {
         .await;
         assert!(r.is_ok(), "{key}: {r:?}");
     }
+}
+
+// ── Edge punctuation and the multilingual profile, through the documents API ─────────────────
+
+#[tokio::test]
+async fn sentence_final_words_are_found_under_both_profiles_with_and_without_a_view() {
+    use ecphoria_core::memory::lexical_ml::LexicalProfile;
+    for profile in [LexicalProfile::Default, LexicalProfile::Multilingual] {
+        let f = fx_with(|c| c.memory.lexical.profile = profile).await;
+        batch(
+            &f.app,
+            vec![
+                doc(
+                    "p/1",
+                    "Contrat. alpha beta gamma delta fin de phrase importante.",
+                    Value::Null,
+                ),
+                doc(
+                    "p/2",
+                    "Le contrat est signé par les deux parties, voir la facture.",
+                    json!([A]),
+                ),
+                doc(
+                    "p/3",
+                    "Notice (confidentielle) : voir PROJ-1234; « budget ».",
+                    json!([B]),
+                ),
+            ],
+        )
+        .await;
+        // No principals: only unrestricted rows, sentence-final words included.
+        assert_eq!(
+            search(&f.app, SERVICE, None, "importante").await,
+            ["p/1"],
+            "{profile:?}"
+        );
+        assert_eq!(
+            search(&f.app, SERVICE, None, "contrat.").await,
+            ["p/1"],
+            "{profile:?}"
+        );
+        // With a view: the restricted rows appear for their audience only.
+        let a = Some(json!([A]));
+        assert_eq!(
+            search(&f.app, SERVICE, a.clone(), "facture").await,
+            ["p/2"],
+            "{profile:?}"
+        );
+        assert_eq!(
+            search(&f.app, SERVICE, a, "PROJ-1234").await,
+            Vec::<String>::new(),
+            "{profile:?}"
+        );
+        let b = Some(json!([B]));
+        assert_eq!(
+            search(&f.app, SERVICE, b.clone(), "PROJ-1234").await,
+            ["p/3"],
+            "{profile:?}"
+        );
+        assert_eq!(
+            search(&f.app, SERVICE, b.clone(), "budget").await,
+            ["p/3"],
+            "{profile:?}"
+        );
+        assert_eq!(
+            search(&f.app, SERVICE, b, "confidentielle").await,
+            ["p/3"],
+            "{profile:?}"
+        );
+        assert!(
+            search(&f.app, SERVICE, None, "facture").await.is_empty(),
+            "{profile:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn french_morphology_accents_and_identifiers_under_multilingual() {
+    use ecphoria_core::memory::lexical_ml::LexicalProfile;
+    let f = fx_with(|c| c.memory.lexical.profile = LexicalProfile::Multilingual).await;
+    let mut docs = vec![
+        doc(
+            "fr/facture",
+            "La facture de mars reste à payer.",
+            Value::Null,
+        ),
+        doc("fr/reseau", "Le réseau est segmenté.", json!([A])),
+        doc(
+            "fr/ecole",
+            "ÉCOLE du quartier, ouverte aux garçons.",
+            Value::Null,
+        ),
+        doc(
+            "fr/ticket",
+            "Voir PROJ-1234 et v2.3.1 pour le détail.",
+            Value::Null,
+        ),
+        doc("fr/signe", "Le contrat est signé.", Value::Null),
+    ];
+    for d in &mut docs {
+        d["facets"]["lang"] = json!("fr");
+    }
+    batch(&f.app, docs).await;
+    for (q, principals, want) in [
+        ("factures", None, vec!["fr/facture"]),
+        ("réseaux", None, vec![]), // restricted to A
+        ("réseaux", Some(json!([A])), vec!["fr/reseau"]),
+        ("reseaux", Some(json!([A])), vec!["fr/reseau"]),
+        ("ecole", None, vec!["fr/ecole"]),
+        ("garcon", None, vec!["fr/ecole"]),
+        ("PROJ-1234", None, vec!["fr/ticket"]),
+        ("v2.3.1", None, vec!["fr/ticket"]),
+        ("signe", None, vec!["fr/signe"]),
+    ] {
+        assert_eq!(
+            search(&f.app, SERVICE, principals, q).await,
+            want,
+            "query {q}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_document_write_routes_have_their_own_longer_deadline() {
+    use crate::rest::routes::RequestTimeouts;
+    let cfg = crate::server::GatewayConfig {
+        request_timeout_secs: 7,
+        documents_timeout_secs: 90,
+        ..Default::default()
+    };
+    let t = RequestTimeouts::from_config(&cfg);
+    assert_eq!((t.default.as_secs(), t.documents.as_secs()), (7, 90));
+    let d = RequestTimeouts::from_config(&crate::server::GatewayConfig::default());
+    assert_eq!((d.default.as_secs(), d.documents.as_secs()), (30, 300));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_request_gets_a_clear_504_and_a_document_write_gets_longer() {
+    use axum::routing::post as axum_post;
+    use std::time::Duration;
+    let slow = |secs: u64| async move {
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+        "done"
+    };
+    let app = crate::rest::routes::with_request_timeouts(
+        Router::new()
+            .route("/api/v1/ingest", axum_post(move || slow(40)))
+            .route("/api/v1/documents/batch", axum_post(move || slow(40)))
+            .route("/api/v1/documents/search", axum_post(move || slow(40)))
+            .route("/api/v1/documents/batch2", axum_post(move || slow(400))),
+        crate::rest::routes::RequestTimeouts {
+            default: Duration::from_secs(30),
+            documents: Duration::from_secs(300),
+        },
+    );
+    let call = |uri: &'static str| {
+        let app = app.clone();
+        async move {
+            let resp = app
+                .oneshot(
+                    HttpRequest::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("x-request-id", "rid-1")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let rid = resp.headers().get("x-request-id").cloned();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (
+                status,
+                rid,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+    // An ordinary route and a read: the 30 s deadline, a JSON body saying so.
+    for uri in ["/api/v1/ingest", "/api/v1/documents/search"] {
+        let (s, rid, b) = call(uri).await;
+        assert_eq!(s, StatusCode::GATEWAY_TIMEOUT, "{uri}");
+        assert_eq!(b["error"]["code"], "REQUEST_TIMEOUT", "{uri}: {b}");
+        assert!(b["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Retrying is safe"));
+        assert_eq!(rid.unwrap(), "rid-1");
+    }
+    // A document write that takes 40 s is within its 300 s deadline; one that takes 400 s is not.
+    let (s, _, _) = call("/api/v1/documents/batch").await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _, _) = call("/api/v1/documents/batch2").await;
+    assert_eq!(s, StatusCode::GATEWAY_TIMEOUT);
+}
+
+#[tokio::test]
+async fn reembed_answers_a_cursor_and_rejects_a_bad_one() {
+    let f = fx().await;
+    let (s, b) = call(
+        &f.app,
+        "POST",
+        "/api/v1/admin/memory/reembed",
+        ADMIN,
+        None,
+        Some(json!({"limit": 2})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    // No embedding provider here: nothing to re-embed, and the walk reports that it is complete.
+    assert_eq!(
+        (b["reembedded"].as_u64(), b["complete"].as_bool()),
+        (Some(0), Some(true))
+    );
+    assert!(b["next_cursor"].is_null());
+    let (s, b) = call(
+        &f.app,
+        "POST",
+        "/api/v1/admin/memory/reembed",
+        ADMIN,
+        None,
+        Some(json!({"cursor": "garbage"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+    assert_eq!(b["error"]["code"], "INVALID_CURSOR");
 }

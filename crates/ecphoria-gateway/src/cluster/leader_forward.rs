@@ -42,14 +42,25 @@ impl ClusterState {
         coordinator: Arc<RwLock<ClusterCoordinator>>,
         peer_http: HashMap<u64, String>,
     ) -> Self {
+        // A write that has to cross one hop should still fail fast rather than hang a client.
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap_or_default();
+        Self::with_client(coordinator, peer_http, client)
+    }
+
+    /// With a client that trusts what the deployment's `https://` peers present (see
+    /// `server::forwarding_client`).
+    pub fn with_client(
+        coordinator: Arc<RwLock<ClusterCoordinator>>,
+        peer_http: HashMap<u64, String>,
+        client: reqwest::Client,
+    ) -> Self {
         Self {
             coordinator,
             peer_http: Arc::new(peer_http),
-            // A write that has to cross one hop should still fail fast rather than hang a client.
-            client: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(30))
-                .build()
-                .unwrap_or_default(),
+            client,
         }
     }
 }

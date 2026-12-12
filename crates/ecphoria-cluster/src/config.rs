@@ -102,6 +102,12 @@ pub struct ClusterConfig {
     /// fragile and can silently drop the whole config.
     #[serde(default)]
     pub peer_http: String,
+    /// PEM file of an extra root CA the forwarding client trusts for `https://` entries of
+    /// `peer_http` / `shard_base_urls` (in addition to the system roots). Empty (default) = when the
+    /// gateway serves TLS with a certificate of its own, that certificate is trusted as a root —
+    /// the shape of a deployment that mounts one self-signed certificate for every pod.
+    #[serde(default)]
+    pub peer_http_ca_path: String,
 }
 
 fn default_shards() -> usize {
@@ -122,6 +128,7 @@ impl Default for ClusterConfig {
             shard_index: 0,
             shard_base_urls: String::new(),
             peer_http: String::new(),
+            peer_http_ca_path: String::new(),
         }
     }
 }
@@ -187,6 +194,7 @@ mod tests {
             shard_index: 0,
             shard_base_urls: String::new(),
             peer_http: String::new(),
+            peer_http_ca_path: String::new(),
         };
         let cloned = config.clone();
         assert_eq!(cloned.node_id, 5);

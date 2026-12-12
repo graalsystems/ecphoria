@@ -52,6 +52,7 @@ use rusqlite::Connection;
 use uuid::Uuid;
 
 use super::acl::{AclView, DocFacets, SearchFilter};
+use super::lexical_ml::{self, LexicalProfile, MlConfig};
 
 /// Version of the on-disk layout (`PRAGMA user_version`). Bumped whenever `mem_docs` changes shape:
 /// an index written by an older build is dropped on open and refilled by the boot-time rebuild
@@ -59,7 +60,9 @@ use super::acl::{AclView, DocFacets, SearchFilter};
 ///
 /// - 1 (implicit, `user_version = 0`): `id, scope, project`.
 /// - 2: adds `acl_set`, `doc_source`, `doc_container`, `doc_lang`, `doc_modified`, `path`.
-const SCHEMA_VERSION: i64 = 2;
+/// - 3: the indexed text has its edge punctuation separated (`facture.` is the token `facture`, no
+///   longer `facture.`), and the tokenizer profile is stored in `lex_meta`.
+const SCHEMA_VERSION: i64 = 3;
 
 /// Up to this many permitted set ids are pushed into the SQL (`acl_set IN (…)`); beyond it the
 /// ACL is checked in Rust while the ranked matches are enumerated, so a caller holding thousands
@@ -121,6 +124,8 @@ pub struct LexicalIndex {
     /// The file on disk was written by an older layout and has been emptied; the caller must
     /// refill it (the engine always does on boot).
     migrated: bool,
+    profile: LexicalProfile,
+    ml: MlConfig,
 }
 
 impl std::fmt::Debug for LexicalIndex {
@@ -132,6 +137,13 @@ impl std::fmt::Debug for LexicalIndex {
 impl LexicalIndex {
     /// Open (or create) the index. `:memory:` gives a private in-process index.
     pub fn open(path: &Path) -> crate::Result<Self> {
+        Self::open_with(path, &crate::config::LexicalConfig::default())
+    }
+
+    /// Open (or create) the index under the configured lexical profile. An index on disk that was
+    /// built with another profile (or an older layout) is emptied and must be refilled.
+    pub fn open_with(path: &Path, cfg: &crate::config::LexicalConfig) -> crate::Result<Self> {
+        let profile = cfg.profile;
         let conn = if path.as_os_str() == ":memory:" {
             Connection::open_in_memory()
         } else {
@@ -157,17 +169,33 @@ impl LexicalIndex {
                 |r| r.get(0),
             )
             .map_err(|e| crate::Error::Storage(format!("lexical schema probe: {e}")))?;
-        let migrated = version < SCHEMA_VERSION && has_tables > 0;
+        // The profile the existing tables were built with (absent in a layout older than 3).
+        let stored_profile: Option<String> = conn
+            .query_row("SELECT v FROM lex_meta WHERE k = 'profile'", [], |r| {
+                r.get(0)
+            })
+            .ok();
+        let outdated = version < SCHEMA_VERSION && has_tables > 0;
+        let other_profile =
+            has_tables > 0 && stored_profile.as_deref().unwrap_or("default") != profile.as_str();
+        let migrated = outdated || other_profile;
         if migrated {
-            // The old layout has no ACL column to filter on, so it cannot be trusted to serve a
-            // restricted corpus: drop it whole. Rebuilding from DuckDB is the designed recovery.
+            // An old layout has no ACL column to filter on, and an index tokenized by another
+            // profile answers queries of the wrong shape: drop it whole. Rebuilding from DuckDB
+            // is the designed recovery.
             tracing::warn!(
                 from = version,
                 to = SCHEMA_VERSION,
-                "lexical index layout is outdated: dropping it, it will be rebuilt from the store"
+                profile = profile.as_str(),
+                was = stored_profile.as_deref().unwrap_or("default"),
+                "lexical index layout or profile changed: dropping it, it will be rebuilt from \
+                 the store"
             );
-            conn.execute_batch("DROP TABLE IF EXISTS mem_fts; DROP TABLE IF EXISTS mem_docs;")
-                .map_err(|e| crate::Error::Storage(format!("lexical migrate: {e}")))?;
+            conn.execute_batch(
+                "DROP TABLE IF EXISTS mem_fts; DROP TABLE IF EXISTS mem_docs;
+                 DROP TABLE IF EXISTS lex_meta;",
+            )
+            .map_err(|e| crate::Error::Storage(format!("lexical migrate: {e}")))?;
         }
 
         conn.execute_batch(&format!(
@@ -188,21 +216,32 @@ impl LexicalIndex {
              CREATE VIRTUAL TABLE IF NOT EXISTS mem_fts USING fts5(
                  subject,
                  content,
-                 tokenize = \"porter unicode61 tokenchars '-_.'\"
+                 tokenize = \"{tokenizer}\"
              );
-             PRAGMA user_version = {SCHEMA_VERSION};"
+             CREATE TABLE IF NOT EXISTS lex_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+             INSERT OR REPLACE INTO lex_meta(k, v) VALUES('profile', '{profile_name}');
+             PRAGMA user_version = {SCHEMA_VERSION};",
+            tokenizer = profile.tokenizer(),
+            profile_name = profile.as_str(),
         ))
         .map_err(|e| crate::Error::Storage(format!("failed to init lexical index: {e}")))?;
 
         Ok(Self {
             db: Mutex::new(conn),
             migrated,
+            profile,
+            ml: MlConfig::from_config(cfg),
         })
     }
 
     /// In-memory index (tests, embedded mode without a data dir).
     pub fn in_memory() -> crate::Result<Self> {
         Self::open(Path::new(":memory:"))
+    }
+
+    /// The lexical profile this index was opened under.
+    pub fn profile(&self) -> LexicalProfile {
+        self.profile
     }
 
     /// Whether opening dropped an index written by an older layout (so it is empty and needs a
@@ -251,9 +290,15 @@ impl LexicalIndex {
                 r.get(0)
             })
             .map_err(|e| crate::Error::Storage(format!("lexical rowid: {e}")))?;
+        // `tokenchars '-_.'` would glue a sentence's full stop to its last word; the text FTS5
+        // sees has edge punctuation separated (the query side does the same when it splits).
         tx.execute(
             "INSERT INTO mem_fts(rowid, subject, content) VALUES(?1, ?2, ?3)",
-            rusqlite::params![rowid, e.subject.as_deref().unwrap_or(""), e.content],
+            rusqlite::params![
+                rowid,
+                lexical_ml::trim_edge_punct(e.subject.as_deref().unwrap_or("")),
+                lexical_ml::trim_edge_punct(&e.content)
+            ],
         )
         .map_err(|e| crate::Error::Storage(format!("lexical fts insert: {e}")))?;
         Ok(())
@@ -390,7 +435,11 @@ impl LexicalIndex {
         limit: usize,
         max_examined: usize,
     ) -> crate::Result<LexicalHits> {
-        let match_expr = match build_match_expr(query) {
+        let expr = match self.profile {
+            LexicalProfile::Default => build_match_expr(query),
+            LexicalProfile::Multilingual => lexical_ml::build_match_expr_ml(query, &self.ml),
+        };
+        let match_expr = match expr {
             Some(e) => e,
             None => return Ok(LexicalHits::default()),
         };
@@ -515,7 +564,7 @@ impl LexicalIndex {
 /// [`super::cognition::lexical_rank`] does, with `bm25()` doing the weighting.
 ///
 /// Returns `None` when nothing usable survives (empty query, all stop words, all punctuation).
-fn build_match_expr(query: &str) -> Option<String> {
+pub(crate) fn build_match_expr(query: &str) -> Option<String> {
     let terms: Vec<String> = query
         .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_' || c == '.'))
         .filter(|t| !t.is_empty())
@@ -1051,5 +1100,76 @@ mod tests {
         assert_eq!(ix.len(), 1);
         // A brand-new file is not one either.
         assert!(!LexicalIndex::in_memory().unwrap().was_migrated());
+    }
+
+    #[test]
+    fn a_profile_change_empties_the_file_and_the_same_profile_keeps_it() {
+        use crate::config::LexicalConfig;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.fts.sqlite");
+        let cfg = |profile| LexicalConfig {
+            profile,
+            ..Default::default()
+        };
+        let a = Uuid::new_v4();
+        {
+            let ix = LexicalIndex::open_with(&path, &cfg(LexicalProfile::Default)).unwrap();
+            ix.put(a, "t", None, Some("s"), "les factures du réseau");
+            assert_eq!(ix.len(), 1);
+        }
+        // Same profile: kept as is.
+        {
+            let ix = LexicalIndex::open_with(&path, &cfg(LexicalProfile::Default)).unwrap();
+            assert!(!ix.was_migrated());
+            assert_eq!(ix.len(), 1);
+        }
+        // Another profile: dropped, to be refilled from the store.
+        let ix = LexicalIndex::open_with(&path, &cfg(LexicalProfile::Multilingual)).unwrap();
+        assert!(ix.was_migrated());
+        assert_eq!(ix.len(), 0);
+        ix.put(a, "t", None, Some("s"), "les factures du réseau");
+        assert_eq!(ix.search("t", None, "facture", 5).unwrap().len(), 1);
+        assert_eq!(ix.search("t", None, "reseaux", 5).unwrap().len(), 1);
+        drop(ix);
+        let ix = LexicalIndex::open_with(&path, &cfg(LexicalProfile::Multilingual)).unwrap();
+        assert!(!ix.was_migrated());
+        assert_eq!(ix.len(), 1);
+    }
+
+    #[test]
+    fn a_layout_older_than_the_edge_punctuation_fix_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.fts.sqlite");
+        LexicalIndex::open(&path)
+            .unwrap()
+            .put(Uuid::new_v4(), "t", None, None, "x y");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch("PRAGMA user_version = 2; DROP TABLE lex_meta;")
+                .unwrap();
+        }
+        assert!(LexicalIndex::open(&path).unwrap().was_migrated());
+    }
+
+    #[test]
+    fn a_sentence_final_word_is_indexed_without_its_full_stop() {
+        let ix = idx();
+        let a = Uuid::new_v4();
+        ix.put(
+            a,
+            "t",
+            None,
+            None,
+            "voir la facture. Puis (ecphoria-core), v1.2.3; PROJ-1234!",
+        );
+        for q in [
+            "facture",
+            "facture.",
+            "ecphoria-core",
+            "v1.2.3",
+            "proj-1234",
+        ] {
+            assert_eq!(ix.search("t", None, q, 5).unwrap().len(), 1, "{q}");
+        }
     }
 }

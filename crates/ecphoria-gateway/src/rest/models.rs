@@ -313,10 +313,13 @@ pub struct TenantCreateRequest {
 /// Re-embed active memories with the currently-configured provider (after a model/dimension change).
 #[derive(Debug, Deserialize)]
 pub struct MemoryReembedRequest {
-    /// Re-embed at most this many memories (oldest-updated first). Defaults to 1000. Call repeatedly
-    /// to page through a larger corpus.
+    /// Page size: re-embed at most this many memories per call (default 1000). The answer carries
+    /// `next_cursor` until the corpus has been walked; post it back as `cursor`.
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Resume a walk: the `next_cursor` of the previous response, unchanged. Absent = start.
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 /// Consolidate a scope's lowest-importance memories into one summary.

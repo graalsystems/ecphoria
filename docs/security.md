@@ -187,6 +187,12 @@ gh attestation verify oci://ghcr.io/graalsystems/ecphoria:<tag> --repo graalsyst
 
 CI also runs `cargo-audit` (RUSTSEC advisories) and `cargo-deny` (license/ban policy) on every build.
 
+## TLS on the HTTP port
+
+`gateway.tls.cert_path` / `key_path` make the REST/MCP/proxy port serve https only, with the
+certificate reloaded from disk when it changes. A half-configured pair refuses to start. gRPC (9432)
+and the Raft RPC identity are unchanged (see below). Operational detail: `docs/deployment.md`, "Gateway TLS".
+
 ## Cluster (Raft) security
 
 - **Inter-node authentication:** set `ECPHORIA_CLUSTER__SECRET` to require a shared Bearer token on

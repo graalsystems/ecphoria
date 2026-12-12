@@ -105,6 +105,28 @@ pub struct GatewayConfig {
     /// The tenant whose published memories are exposed when `publish_enabled` (default `"default"`).
     #[serde(default)]
     pub publish_tenant: Option<String>,
+    /// TLS for the HTTP listener (REST, MCP, metrics, probes): `cert_path` and `key_path`, both or
+    /// neither (`ECPHORIA_GATEWAY__TLS__CERT_PATH` / `ECPHORIA_GATEWAY__TLS__KEY_PATH`). One without
+    /// the other refuses to start. The files are re-read when they change, so a rotated certificate
+    /// is served without a restart. gRPC is not covered.
+    #[serde(default)]
+    pub tls: crate::tls::GatewayTlsConfig,
+    /// Deadline of an ordinary HTTP request, in seconds (default 30). A request that outlives it is
+    /// answered 504 `REQUEST_TIMEOUT`.
+    #[serde(default = "default_request_timeout_secs")]
+    pub request_timeout_secs: u64,
+    /// Deadline of a document write (`POST /documents`, `/batch`, `/acl`, `/expire`, `/prune`), in
+    /// seconds (default 300): a few hundred documents embedded by a remote provider do not fit in 30.
+    #[serde(default = "default_documents_timeout_secs")]
+    pub documents_timeout_secs: u64,
+}
+
+fn default_request_timeout_secs() -> u64 {
+    30
+}
+
+fn default_documents_timeout_secs() -> u64 {
+    300
 }
 
 impl std::fmt::Debug for GatewayConfig {
@@ -125,6 +147,9 @@ impl std::fmt::Debug for GatewayConfig {
             .field("rate_limit_per_key", &self.rate_limit_per_key)
             .field("oidc_enabled", &self.oidc.enabled)
             .field("audit_db_path", &self.audit_db_path)
+            .field("tls", &self.tls)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("documents_timeout_secs", &self.documents_timeout_secs)
             .finish()
     }
 }
@@ -163,8 +188,51 @@ impl Default for GatewayConfig {
             cdc_sink_url: None,
             publish_enabled: false,
             publish_tenant: None,
+            tls: crate::tls::GatewayTlsConfig::default(),
+            request_timeout_secs: default_request_timeout_secs(),
+            documents_timeout_secs: default_documents_timeout_secs(),
         }
     }
+}
+
+/// The reqwest client for pod-to-pod HTTP hops.
+///
+/// Trusts, besides the system roots, the PEM at `ca_path` when one is configured, else the
+/// gateway's own certificate chain (so a fleet sharing one self-signed certificate works with no
+/// extra setting). A file that cannot be read or parsed is a startup error: a silent fallback would
+/// surface later as every forwarded write failing its handshake.
+pub(crate) fn forwarding_client(
+    ca_path: Option<&str>,
+    gateway_tls: Option<&crate::tls::TlsPaths>,
+    hop_timeout: std::time::Duration,
+) -> Result<reqwest::Client> {
+    // A write that has to cross one hop should fail rather than hang a client, but not sooner
+    // than the leader would have answered it: the hop waits as long as the longest request
+    // deadline, and this node's own deadline (per route) is what cuts a request short.
+    let mut builder = reqwest::Client::builder().timeout(hop_timeout);
+    let root_file: Option<std::path::PathBuf> = match (ca_path, gateway_tls) {
+        (Some(p), _) => Some(p.into()),
+        (None, Some(t)) => Some(t.cert.clone()),
+        (None, None) => None,
+    };
+    if let Some(path) = root_file {
+        let pem = std::fs::read(&path).map_err(|e| {
+            crate::Error::Tls(format!(
+                "reading the CA for peer HTTP forwarding '{}': {e}",
+                path.display()
+            ))
+        })?;
+        let config = crate::tls::client_config_trusting(&pem).map_err(|e| {
+            crate::Error::Tls(format!(
+                "the CA for peer HTTP forwarding '{}': {e}",
+                path.display()
+            ))
+        })?;
+        builder = builder.use_preconfigured_tls(config);
+    }
+    builder
+        .build()
+        .map_err(|e| crate::Error::Tls(format!("building the peer HTTP client: {e}")))
 }
 
 /// Whether a `host:port` bind address targets only the loopback interface. Anything that does
@@ -222,6 +290,14 @@ pub struct GatewayServer {
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
     pg_handle: Option<crate::pg_wire::handler::PgWireHandle>,
     grpc_handle: Option<crate::grpc::service::GrpcHandle>,
+    /// Where the HTTP listener is bound (the real port when `listen` asked for 0).
+    http_addr: std::net::SocketAddr,
+    /// Whether the HTTP listener serves TLS.
+    http_tls: bool,
+    /// The certificate-reload watcher, stopped on shutdown.
+    tls_reload: Option<tokio::task::JoinHandle<()>>,
+    /// The HTTP accept loop, awaited on shutdown so in-flight requests drain.
+    http_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl GatewayServer {
@@ -270,6 +346,14 @@ impl GatewayServer {
         // A typo'd role (`key@tenant:servce`) used to become `writer`. Refuse to start instead.
         crate::auth::middleware::validate_api_keys(&config.api_keys)
             .map_err(|e| crate::Error::Auth(format!("invalid gateway.api_keys: {e}")))?;
+
+        // Half-configured TLS is refused before anything is bound: serving clear text because one
+        // path was forgotten is exactly the failure to prevent.
+        let tls_paths = config.tls.resolve()?;
+        let tls_acceptor = match &tls_paths {
+            Some(paths) => Some(crate::tls::SharedAcceptor::load(paths)?),
+            None => None,
+        };
 
         let listen_addr = config.listen.clone();
 
@@ -332,6 +416,19 @@ impl GatewayServer {
 
         // Build cluster state for leader-forwarding middleware. `peer_http` is what lets a
         // follower forward a write instead of answering a 307 the client cannot follow.
+        // The client for the hops between pods (leader forwarding, shard routing). `https://` peer
+        // URLs verify the peer's certificate against the system roots plus an extra root: the
+        // configured `cluster.peer_http_ca_path`, else this gateway's own certificate (a fleet
+        // that mounts one self-signed certificate on every pod needs no other setting).
+        let forward_client = match coordinator.as_ref() {
+            Some(coord) => {
+                let ca = coord.read().await.peer_http_ca_path();
+                let hop = crate::rest::routes::RequestTimeouts::from_config(&config).longest();
+                forwarding_client(ca.as_deref(), tls_paths.as_ref(), hop)?
+            }
+            None => reqwest::Client::new(),
+        };
+
         let cluster_state = match coordinator.as_ref() {
             Some(coord) => {
                 let peer_http = coord.read().await.peer_http();
@@ -342,9 +439,10 @@ impl GatewayServer {
                          Behind a Service that means (N-1)/N of writes fail for such a client."
                     );
                 }
-                Some(crate::cluster::leader_forward::ClusterState::new(
+                Some(crate::cluster::leader_forward::ClusterState::with_client(
                     coord.clone(),
                     peer_http,
+                    forward_client.clone(),
                 ))
             }
             None => None,
@@ -358,7 +456,7 @@ impl GatewayServer {
                     router: std::sync::Arc::new(c.shard_router()),
                     my_shard: c.shard_index(),
                     base_urls: std::sync::Arc::new(c.shard_base_urls()),
-                    http: reqwest::Client::new(),
+                    http: forward_client.clone(),
                     forward_secret: cluster_secret.clone().map(std::sync::Arc::new),
                 })
             }
@@ -425,19 +523,35 @@ impl GatewayServer {
             .local_addr()
             .map_err(|e| crate::Error::Bind(e.to_string()))?;
 
-        tracing::info!(%local_addr, "HTTP server listening");
+        tracing::info!(%local_addr, tls = tls_acceptor.is_some(), "HTTP server listening");
 
         // Spawn HTTP server with graceful shutdown
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
-        tokio::spawn(async move {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async {
+        let http_tls = tls_acceptor.is_some();
+        let mut tls_reload = None;
+        let http_task = match tls_acceptor {
+            Some(acceptor) => {
+                if let Some(paths) = tls_paths.clone() {
+                    tls_reload = Some(crate::tls::spawn_reload(
+                        acceptor.clone(),
+                        paths,
+                        crate::tls::RELOAD_POLL,
+                    ));
+                }
+                tokio::spawn(crate::tls::serve(listener, app, acceptor, async {
                     let _ = shutdown_rx.await;
-                })
-                .await
-                .ok();
-        });
+                }))
+            }
+            None => tokio::spawn(async move {
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await
+                    .ok();
+            }),
+        };
 
         // Start PG wire protocol server
         let pg_addr = config.pg_listen.clone();
@@ -493,7 +607,21 @@ impl GatewayServer {
             shutdown_tx: Some(shutdown_tx),
             pg_handle,
             grpc_handle,
+            http_addr: local_addr,
+            http_tls,
+            tls_reload,
+            http_task: Some(http_task),
         })
+    }
+
+    /// The address the HTTP listener is bound to (useful when `listen` used port 0).
+    pub fn http_addr(&self) -> std::net::SocketAddr {
+        self.http_addr
+    }
+
+    /// Whether the HTTP listener serves TLS.
+    pub fn http_tls(&self) -> bool {
+        self.http_tls
     }
 
     /// Gracefully shut down all listeners.
@@ -506,6 +634,14 @@ impl GatewayServer {
         // Signal HTTP server
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
+        }
+        if let Some(h) = self.tls_reload.take() {
+            h.abort();
+        }
+        if let Some(h) = self.http_task.take() {
+            if tokio::time::timeout(drain_timeout, h).await.is_err() {
+                tracing::warn!("HTTP server still draining after {drain_timeout:?}");
+            }
         }
 
         // Signal gRPC server (uses tonic's graceful shutdown)

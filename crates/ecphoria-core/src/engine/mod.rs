@@ -65,6 +65,17 @@ pub struct DocumentIngestResult {
     pub updated: usize,
 }
 
+/// One page of [`EcphoriaEngine::memory_reembed_page`].
+#[derive(Debug, Default)]
+pub struct MemoryReembedPage {
+    /// The memories whose fresh vectors are to be applied (nothing is written yet).
+    pub rows: Vec<MemoryRow>,
+    /// Memories read in this page (including those whose embedding failed).
+    pub scanned: usize,
+    /// Where the next page starts; `None` once the walk reached its end.
+    pub next: Option<EventCursor>,
+}
+
 /// One page of [`EcphoriaEngine::reindex_unembedded_page`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReindexPage {
@@ -157,6 +168,8 @@ pub struct EcphoriaEngine {
     /// Inverted (FTS5) index over memories — the lexical arm of hybrid retrieval. Advisory: it
     /// yields candidate ids that are re-read from `memory_store` under the active/scope filter.
     lexical_index: Arc<LexicalIndex>,
+    /// Parsed `memory.lexical` settings, used by the second stage under the multilingual profile.
+    lexical_ml: crate::memory::lexical_ml::MlConfig,
     /// Records searches so retrieval quality can be measured against real questions rather than
     /// hand-written ones. `None` unless `memory.query_log.enabled`.
     query_log: Option<QueryLogger>,
@@ -289,12 +302,17 @@ impl EcphoriaEngine {
         // memory when that is), and is rebuilt from it — DuckDB stays the single source of truth,
         // so a deleted or corrupt index file costs a rebuild, never data.
         let lexical_index = Arc::new(
-            LexicalIndex::open(&Self::lexical_index_path(&config.memory.cognition.db_path))
-                .unwrap_or_else(|e| {
-                    tracing::warn!(error = %e, "falling back to in-memory lexical index");
-                    LexicalIndex::in_memory().expect("in-memory lexical index")
-                }),
+            LexicalIndex::open_with(
+                &Self::lexical_index_path(&config.memory.cognition.db_path),
+                &config.memory.lexical,
+            )
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "falling back to in-memory lexical index");
+                LexicalIndex::open_with(Path::new(":memory:"), &config.memory.lexical)
+                    .expect("in-memory lexical index")
+            }),
         );
+        let lexical_ml = crate::memory::lexical_ml::MlConfig::from_config(&config.memory.lexical);
         if let Err(e) = Self::rebuild_lexical_index(&memory_store, &lexical_index).await {
             tracing::warn!(error = %e, "failed to rebuild lexical index");
         }
@@ -571,6 +589,7 @@ impl EcphoriaEngine {
             memory_store,
             memory_index,
             lexical_index,
+            lexical_ml,
             query_log,
             modal: crate::memory::semantic::MultiModalStore::new(),
             ingest,
@@ -2576,7 +2595,12 @@ impl EcphoriaEngine {
         let candidates: Vec<Memory> = candidates.into_iter().filter(|m| passes(m)).collect();
         // Keep the per-arm signals, not just the ordering: the fused score is rank-derived and
         // says nothing about how well anything actually matched.
-        let ranked = lexical_rank(query, &candidates);
+        let ranked = match self.lexical_index.profile() {
+            crate::memory::lexical_ml::LexicalProfile::Default => lexical_rank(query, &candidates),
+            crate::memory::lexical_ml::LexicalProfile::Multilingual => {
+                crate::memory::lexical_ml::lexical_rank_ml(query, &candidates, &self.lexical_ml)
+            }
+        };
         let mut lex_scores: std::collections::HashMap<uuid::Uuid, f32> =
             std::collections::HashMap::with_capacity(ranked.len());
         let mut lex_ids: Vec<uuid::Uuid> = Vec::with_capacity(ranked.len());
@@ -3736,7 +3760,8 @@ impl EcphoriaEngine {
     /// Re-embed active memories with the currently-configured provider — run this after switching
     /// embedding model or dimension so existing memories are searchable under the new vectors.
     ///
-    /// Fetches up to `limit` active memories (oldest-updated first, so repeated calls page forward),
+    /// Fetches up to `limit` active memories (in `(created_at, id)` order; walk further with
+    /// [`Self::memory_reembed_page`]'s cursor),
     /// recomputes each vector from the memory's content, and returns the refreshed [`MemoryRow`]s
     /// (state unchanged = Active, so applying re-persists the row and re-indexes its vector). Writes
     /// nothing — the gateway applies locally via [`Self::memory_apply_rows`] or, in cluster mode,
@@ -3744,10 +3769,23 @@ impl EcphoriaEngine {
     /// if no embedding provider is configured. A per-memory embedding failure skips that memory
     /// (leaving its old vector intact) rather than dropping it.
     pub async fn memory_reembed_plan(&self, limit: usize) -> Result<Vec<MemoryRow>> {
+        Ok(self.memory_reembed_page(None, limit).await?.rows)
+    }
+
+    /// One page of the re-embedding walk: at most `limit` active memories strictly after `after` in
+    /// `(created_at, id)` order. Start with `None`, pass back [`MemoryReembedPage::next`] until it is
+    /// `None`. The cursor moves past every memory read, embedded or not, so a memory the provider
+    /// keeps refusing cannot hold the walk in place.
+    pub async fn memory_reembed_page(
+        &self,
+        after: Option<&EventCursor>,
+        limit: usize,
+    ) -> Result<MemoryReembedPage> {
         if self.embedding.is_none() {
-            return Ok(Vec::new());
+            return Ok(MemoryReembedPage::default());
         }
-        let memories = self.memory_store.all_active(limit).await?;
+        let (memories, next) = self.memory_store.all_active_after(after, limit).await?;
+        let scanned = memories.len();
         let mut rows = Vec::with_capacity(memories.len());
         for memory in memories {
             match self.embed_document_text(&memory.content).await {
@@ -3762,7 +3800,11 @@ impl EcphoriaEngine {
                 }
             }
         }
-        Ok(rows)
+        Ok(MemoryReembedPage {
+            rows,
+            scanned,
+            next,
+        })
     }
 
     /// Re-embed active memories and apply the refreshed vectors locally (single-node convenience).
@@ -5387,3 +5429,9 @@ mod acl_tests;
 
 #[cfg(test)]
 mod documents_tests;
+
+#[cfg(test)]
+mod lexical_tests;
+
+#[cfg(test)]
+mod embedding_tests;

@@ -52,39 +52,7 @@ fn build_tls_acceptor(
     cert_path: &str,
     key_path: &str,
 ) -> Result<Arc<TlsAcceptor>, Box<dyn std::error::Error>> {
-    use tokio_rustls::rustls::pki_types::pem::{self, PemObject};
-    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
-    use tokio_rustls::rustls::ServerConfig;
-
-    let cert_bytes =
-        std::fs::read(cert_path).map_err(|e| format!("PG TLS: reading cert '{cert_path}': {e}"))?;
-    let key_bytes =
-        std::fs::read(key_path).map_err(|e| format!("PG TLS: reading key '{key_path}': {e}"))?;
-
-    // PEM parsing lives in rustls-pki-types (`PemObject`); the former `rustls-pemfile` crate was a
-    // thin wrapper over the same code and is unmaintained (RUSTSEC-2025-0134).
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_bytes)
-        .collect::<Result<_, _>>()
-        .map_err(|e| format!("PG TLS: parsing cert PEM: {e}"))?;
-    if certs.is_empty() {
-        return Err(format!("PG TLS: no certificates found in '{cert_path}'").into());
-    }
-    let key: PrivateKeyDer<'static> = match PrivateKeyDer::from_pem_slice(&key_bytes) {
-        Ok(key) => key,
-        Err(pem::Error::NoItemsFound) => {
-            return Err(format!("PG TLS: no private key found in '{key_path}'").into())
-        }
-        Err(e) => return Err(format!("PG TLS: parsing key PEM: {e}").into()),
-    };
-
-    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
-    let config = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("PG TLS: protocol setup: {e}"))?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| format!("PG TLS: invalid cert/key pair: {e}"))?;
-
+    let config = crate::tls::load_server_config(cert_path, key_path, "PG TLS", &[])?;
     Ok(Arc::new(TlsAcceptor::from(Arc::new(config))))
 }
 
