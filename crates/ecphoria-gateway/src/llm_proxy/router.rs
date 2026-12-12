@@ -1483,4 +1483,48 @@ mod tests {
         assert_eq!(req.max_tokens, Some(1000));
         assert_eq!(req.stream, Some(false));
     }
+
+    /// The proxy pastes retrieved context into a prompt, and it has no principals to assert, so
+    /// the context is built for an anonymous reader: a restricted memory — of the user the chat is
+    /// for, or of anyone — never reaches the prompt. No model is involved: this is the function
+    /// that builds the block both `/v1/chat/completions` and `/v1/messages` send upstream.
+    #[tokio::test]
+    async fn auto_rag_context_never_contains_a_restricted_memory() {
+        use ecphoria_core::memory::cognition::MemoryInput;
+        let mut c = ecphoria_core::CoreConfig::default();
+        c.memory.episodic.db_path = ":memory:".into();
+        c.memory.state.db_path = ":memory:".into();
+        c.memory.cognition.db_path = ":memory:".into();
+        c.runtime.db_path = ":memory:".into();
+        let engine = EcphoriaEngine::new(c).await.unwrap();
+        let scope = MemoryScope {
+            tenant_id: "acme".into(),
+            user_id: Some("u1".into()),
+            agent_id: None,
+            session_id: None,
+        };
+        for (subject, text, acl) in [
+            ("m/open", "RAG-OPEN heron schedule", None),
+            (
+                "m/mine",
+                "RAG-SEALED-A heron schedule",
+                Some(vec!["user:a@x.fr".to_string()]),
+            ),
+            ("m/nobody", "RAG-SEALED-NOBODY heron schedule", Some(vec![])),
+        ] {
+            let mut input = MemoryInput::new(scope.clone(), text).with_subject(subject);
+            if let Some(a) = acl {
+                input = input.with_acl(a);
+            }
+            engine.memory_add(input).await.unwrap();
+        }
+        let ctx = build_rag_context(&engine, Some("acme"), "heron schedule", Some("u1"))
+            .await
+            .expect("the open memory is found");
+        assert!(ctx.contains("RAG-OPEN"), "{ctx}");
+        assert!(
+            !ctx.contains("RAG-SEALED"),
+            "a restricted memory reached the prompt: {ctx}"
+        );
+    }
 }

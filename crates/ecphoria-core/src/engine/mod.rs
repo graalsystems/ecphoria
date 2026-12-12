@@ -60,6 +60,9 @@ pub struct DocumentIngestResult {
     pub confirmed: usize,
     /// Sections that vanished from the source and were expired.
     pub removed: usize,
+    /// Of the `confirmed` sections, those whose text was identical but whose ACL, facets or
+    /// metadata changed and were updated in place (no new version, embedding untouched).
+    pub updated: usize,
 }
 
 /// One page of [`EcphoriaEngine::reindex_unembedded_page`].
@@ -1450,10 +1453,76 @@ impl EcphoriaEngine {
                 .find_active_by_subject(&input.scope, &subject, input.project.as_deref())
                 .await?;
             if let Some(existing) = actives.first() {
+                // Document sections (`mem_type = "chunk"`) are written by a corpus loader that
+                // states the section's audience, facets and metadata *in full* on every write:
+                // what it sends replaces what is stored. Any other writer that sends no ACL is
+                // not saying "unrestricted", it is not saying anything, so a restricted row keeps
+                // its audience (never widened by a write that did not mention it).
+                let is_doc = input.mem_type.as_deref() == Some("chunk");
+                let audience = |existing_acl: &Option<Vec<String>>| -> Option<Vec<String>> {
+                    if is_doc || input.acl.is_some() {
+                        input
+                            .acl
+                            .as_deref()
+                            .map(crate::memory::acl::normalize_principals)
+                    } else {
+                        existing_acl.clone()
+                    }
+                };
                 if existing.content.trim() == input.content.trim() {
-                    // Confirmed: bump importance + version; preserve the existing embedding when
-                    // we couldn't re-embed (else upsert_raw would NULL the stored vector).
+                    // Confirmed. The text is the same, but the *envelope* may not be: a new ACL,
+                    // new facets or new metadata on identical text update the row in place — same
+                    // id, no new version, no supersession, embedding untouched.
                     let mut m = existing.clone();
+                    let new_acl = audience(&existing.acl);
+                    let new_facets = if is_doc || !input.facets.is_empty() {
+                        input.facets.clone()
+                    } else {
+                        existing.facets.clone()
+                    };
+                    // Metadata is replaced for a document section only (its loader states it in
+                    // full). A memory confirmed by an identical write keeps the metadata it has,
+                    // as it always did: the second writer's provenance must not erase the first's.
+                    let new_meta = if is_doc {
+                        input.metadata.clone()
+                    } else {
+                        existing.metadata.clone()
+                    };
+                    let envelope_changed = new_acl != existing.acl
+                        || new_facets != existing.facets
+                        || new_meta != existing.metadata
+                        || (is_doc && input.project != existing.project);
+                    if is_doc && !envelope_changed {
+                        // A reload of an unchanged document writes nothing at all.
+                        return Ok((
+                            MemoryAdd {
+                                memory: m,
+                                outcome: MemoryOutcome::Confirmed,
+                            },
+                            Vec::new(),
+                        ));
+                    }
+                    m.acl = new_acl;
+                    m.facets = new_facets;
+                    m.metadata = new_meta;
+                    if is_doc {
+                        m.project = input.project.clone();
+                        m.updated_at = chrono::Utc::now();
+                        // The vector is not carried: the apply path keeps the stored one for a
+                        // row whose text is unchanged (see `preserve_embeddings`).
+                        return Ok((
+                            MemoryAdd {
+                                memory: m.clone(),
+                                outcome: MemoryOutcome::Confirmed,
+                            },
+                            vec![MemoryRow {
+                                memory: m,
+                                embedding: None,
+                            }],
+                        ));
+                    }
+                    // Preserve the existing embedding when we couldn't re-embed (else upsert_raw
+                    // would NULL the stored vector). Importance and version are reinforced.
                     m.importance = importance.max(existing.importance);
                     m.version += 1;
                     m.updated_at = chrono::Utc::now();
@@ -1479,10 +1548,11 @@ impl EcphoriaEngine {
                 if cog.contradiction_review {
                     let mut mem = Memory::new(input.scope.clone(), input.content.clone());
                     mem.subject = Some(subject);
+                    mem.project = input.project.clone();
                     mem.importance = importance;
                     mem.source_event_ids = input.source_event_ids.clone();
                     mem.metadata = input.metadata.clone();
-                    mem.acl = input.acl.clone();
+                    mem.acl = audience(&existing.acl);
                     mem.facets = input.facets.clone();
                     if let Some(t) = &input.mem_type {
                         mem.mem_type = t.clone();
@@ -1527,7 +1597,10 @@ impl EcphoriaEngine {
                 mem.valid_from = valid_at;
                 mem.source_event_ids = input.source_event_ids.clone();
                 mem.metadata = input.metadata.clone();
-                mem.acl = input.acl.clone();
+                // The new version carries the audience of the new write — a document write states
+                // it; any other writer that states none inherits the row it replaces, so it can
+                // never turn a restricted section into an open one by omission.
+                mem.acl = audience(&actives[0].acl);
                 mem.facets = input.facets.clone();
                 if let Some(t) = &input.mem_type {
                     mem.mem_type = t.clone();
@@ -1755,12 +1828,45 @@ impl EcphoriaEngine {
         Ok(adds)
     }
 
+    /// Give an active row that carries no vector the one already stored for the same text.
+    ///
+    /// A row without a vector is how an **in-place update** (a new ACL or new facets on identical
+    /// text) travels: shipping the embedding through the Raft log for a permission change would
+    /// make an ACL refresh as heavy as a re-ingest. `INSERT OR REPLACE` would otherwise null the
+    /// stored vector, and the vector index would never learn the row's new attributes. Every node
+    /// holds the same previous row (it applied the same log), so every node resolves the same
+    /// vector — the replay stays deterministic. A row whose text changed gets nothing.
+    async fn preserve_embeddings(&self, mut rows: Vec<MemoryRow>) -> Result<Vec<MemoryRow>> {
+        let wanting: Vec<&Memory> = rows
+            .iter()
+            .filter(|r| r.embedding.is_none() && r.memory.state == MemoryState::Active)
+            .map(|r| &r.memory)
+            .collect();
+        if wanting.is_empty() {
+            return Ok(rows);
+        }
+        let mut found = self
+            .memory_store
+            .embeddings_for_same_content(&wanting)
+            .await?;
+        if found.is_empty() {
+            return Ok(rows);
+        }
+        for row in &mut rows {
+            if row.embedding.is_none() && row.memory.state == MemoryState::Active {
+                row.embedding = found.remove(&row.memory.id);
+            }
+        }
+        Ok(rows)
+    }
+
     /// Batched [`Self::memory_apply_rows`]: one DuckDB transaction, one lexical transaction, and
     /// the vector index updated per row (USearch has no batch API and is already in-memory).
     async fn memory_apply_rows_batch(&self, rows: Vec<MemoryRow>) -> Result<u64> {
         if rows.is_empty() {
             return Ok(0);
         }
+        let rows = self.preserve_embeddings(rows).await?;
         self.memory_store.upsert_raw_batch(&rows).await?;
 
         let mut lexical_upserts: Vec<crate::memory::lexical::LexicalEntry> = Vec::new();
@@ -2109,6 +2215,7 @@ impl EcphoriaEngine {
     /// (active rows are (re)indexed when they carry an embedding; superseded/expired rows are
     /// removed from the index). Deterministic — used by both [`Self::memory_add`] and Raft apply.
     pub async fn memory_apply_rows(&self, rows: Vec<MemoryRow>) -> Result<u64> {
+        let rows = self.preserve_embeddings(rows).await?;
         let n = rows.len() as u64;
         for row in &rows {
             self.memory_store
@@ -5269,8 +5376,14 @@ const _: fn() = || {
 #[cfg(feature = "agentic")]
 mod agentic;
 
+mod documents;
+pub use documents::*;
+
 #[cfg(test)]
 mod tests;
 
 #[cfg(test)]
 mod acl_tests;
+
+#[cfg(test)]
+mod documents_tests;

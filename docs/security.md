@@ -104,6 +104,22 @@ cannot gain instruction rank. The response cache is keyed by **(tenant, user, re
 fingerprint)**, so a RAG-augmented answer is never replayed across users or after the underlying
 memories change; vector-similarity cache hits are opt-in (`gateway.llm_cache_similarity`).
 
+## Document ACLs and the two deliberate Bypass paths
+
+Every document or memory row carries an optional audience (`acl`; `null` = unrestricted). Reads
+resolve the caller to an `AclView` once (`auth/principals.rs`); the lexical and vector arms both
+filter on it before ranking, so a restricted row never reaches a result, a rerank prompt or an
+auto-RAG context. Service keys may only POST `/documents/search`, `/documents/read` and `/mcp`
+(read-only tools); reader keys cannot POST at all. An architecture test (`auth/acl_guard.rs`) fails
+the build if a gateway handler reads without a view or uses `AclView::Bypass` outside an allowlist.
+
+Two paths are `Bypass` **by design** and are tenant-admin tooling, not retrieval:
+
+- `/admin/tenants/{t}/export` returns the whole tenant, restricted rows included.
+- The outbound CDC sink (`/memories/watch` and sink forwarders) emits every change, restricted or not.
+
+Treat both as holding the data of every audience in the tenant.
+
 ## Tool gateway (SSRF)
 
 Registering a downstream MCP server validates the URL shape; **each outbound tool call** then

@@ -261,6 +261,27 @@ rest, and expires any that vanished. Returns
 Pass `valid_from` — the source commit date — so the timeline reflects when the documentation
 changed rather than when the import ran. See [Knowledge base](./knowledge-base.md).
 
+### Documents API (batch, permissions, search, read)
+
+```bash
+POST /api/v1/documents/batch    # writer/admin; {project, documents:[{path, content, valid_from?, acl?, facets?, metadata?}]}
+POST /api/v1/documents/acl      # writer/admin; {project, updates:[{path, acl}]}  (null = unrestricted, [] = nobody)
+POST /api/v1/documents/expire   # writer/admin; {project, paths:[...]}
+POST /api/v1/documents/search   # service/admin; {project, query, k<=20, filters?, principals?}
+POST /api/v1/documents/read     # service/admin; {project, path, section?, filters?, principals?}
+GET  /api/v1/documents/stats    # counts by source/container, restricted documents
+POST /api/v1/documents/prune    # now needs path_prefix or whole_project:true
+```
+
+A document is a set of `chunk` memories addressed `path#Heading > Sub`. Path identity in the store is
+case-insensitive; the original case is returned. An unchanged reload writes nothing; a changed ACL
+or facet on identical text is updated in place (same row ids, stored vectors kept) and is effective
+immediately in both the lexical and vector arms. More than 500 documents gives 400
+`TOO_MANY_DOCUMENTS`; a bad document goes to `errors` without failing the batch. In cluster mode the
+rows replicate through Raft (`MemoryUpsert`). Errors use the standard envelope with UPPERCASE codes.
+MCP: `search_documents`, `read_document`, `context_pack` (read-only tools, available to service and
+reader keys).
+
 ### Upsert on your own identifier
 
 ```bash
@@ -444,7 +465,7 @@ ORDER BY cnt DESC;
 
 ## MCP (Model Context Protocol)
 
-Ecphoria includes a built-in MCP server at `/mcp` using Streamable HTTP transport, advertising 25
+Ecphoria includes a built-in MCP server at `/mcp` using Streamable HTTP transport, advertising 28
 tools. Any MCP client connects — see [Connect an editor](./connect-claude.md) for Claude Code,
 OpenCode and Claude Desktop configuration.
 

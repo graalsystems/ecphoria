@@ -281,6 +281,21 @@ fn parse_ts(s: &str) -> DateTime<Utc> {
         .unwrap_or_else(|_| Utc::now())
 }
 
+/// Counts over the active document sections of a project (see [`MemoryStore::document_stats`]).
+#[derive(Debug, Clone, Default)]
+pub struct DocumentStats {
+    pub documents: usize,
+    pub sections: usize,
+    /// Documents carrying an ACL (including the empty one).
+    pub restricted: usize,
+    /// Documents per `source`, most numerous first (a missing source is `""`).
+    pub by_source: Vec<(String, usize)>,
+    /// Documents per `container`, top 50.
+    pub by_container: Vec<(String, usize)>,
+    /// Latest write to any active section.
+    pub last_ingest_at: Option<DateTime<Utc>>,
+}
+
 /// Build an [`Edge`] from a row selecting exactly:
 /// `id, src, relation, dst, weight, source_memory_id, valid_from::VARCHAR, valid_to::VARCHAR, state, invalidated_by`.
 fn edge_from_row(r: &duckdb::Row) -> duckdb::Result<Edge> {
@@ -1545,6 +1560,127 @@ impl MemoryStore {
                 Err(e)
             }
         }
+    }
+
+    /// The stored embedding of each row whose id exists **with the same content**.
+    ///
+    /// An in-place update (a new ACL or facets on unchanged text) travels as a row without a
+    /// vector, because shipping the vector through the Raft log for a permissions change would
+    /// make an ACL refresh as heavy as a re-ingest. `INSERT OR REPLACE` would then null the stored
+    /// embedding, so the apply path asks for it here and carries it forward. Content is compared
+    /// so that a row whose text changed never inherits the vector of the old text.
+    pub async fn embeddings_for_same_content(
+        &self,
+        rows: &[&Memory],
+    ) -> crate::Result<std::collections::HashMap<Uuid, Vec<f32>>> {
+        const BATCH: usize = 256;
+        let mut found = std::collections::HashMap::new();
+        for chunk in rows.chunks(BATCH) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT id, content, embedding::VARCHAR FROM memories \
+                 WHERE id IN ({placeholders}) AND embedding IS NOT NULL"
+            );
+            let db = self.read_conn();
+            let mut stmt = db
+                .prepare(&sql)
+                .map_err(|e| crate::Error::Query(e.to_string()))?;
+            let boxed: Vec<Box<dyn duckdb::ToSql>> = chunk
+                .iter()
+                .map(|m| Box::new(m.id.to_string()) as Box<dyn duckdb::ToSql>)
+                .collect();
+            let refs: Vec<&dyn duckdb::ToSql> = boxed.iter().map(|b| b.as_ref()).collect();
+            let got = stmt
+                .query_map(refs.as_slice(), |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                })
+                .map_err(|e| crate::Error::Query(e.to_string()))?;
+            for (id, content, emb) in got.filter_map(|r| r.ok()) {
+                let Ok(id) = Uuid::parse_str(&id) else {
+                    continue;
+                };
+                let same = chunk.iter().any(|m| m.id == id && m.content == content);
+                if !same {
+                    continue;
+                }
+                if let Some(v) = emb
+                    .and_then(|s| serde_json::from_str::<Vec<f32>>(&s).ok())
+                    .filter(|v| !v.is_empty())
+                {
+                    found.insert(id, v);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Counts over the active document sections of one project (`mem_type = 'chunk'`), for
+    /// `GET /documents/stats`. A document is the part of a subject before the first `#`.
+    pub async fn document_stats(
+        &self,
+        scope: &MemoryScope,
+        project: &str,
+    ) -> crate::Result<DocumentStats> {
+        let (where_sql, mut params) = scope.where_clause();
+        params.push(project.to_string());
+        let base = format!(
+            "FROM memories WHERE {where_sql} AND project = ? AND mem_type = 'chunk' \
+             AND state = 'active'"
+        );
+        let doc = "split_part(subject, '#', 1)";
+        let db = self.read_conn();
+        let boxed = |ps: &[String]| -> Vec<Box<dyn duckdb::ToSql>> {
+            ps.iter()
+                .map(|p| Box::new(p.clone()) as Box<dyn duckdb::ToSql>)
+                .collect()
+        };
+        let err = |e: duckdb::Error| crate::Error::Query(e.to_string());
+        let b = boxed(&params);
+        let refs: Vec<&dyn duckdb::ToSql> = b.iter().map(|x| x.as_ref()).collect();
+
+        let mut out = DocumentStats::default();
+        let sql = format!(
+            "SELECT COUNT(DISTINCT {doc}), COUNT(*), \
+             COUNT(DISTINCT CASE WHEN acl_set IS NOT NULL THEN {doc} END), \
+             max(updated_at)::VARCHAR {base}"
+        );
+        let (docs, sections, restricted, last): (i64, i64, i64, Option<String>) = db
+            .query_row(&sql, refs.as_slice(), |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .map_err(err)?;
+        out.documents = docs as usize;
+        out.sections = sections as usize;
+        out.restricted = restricted as usize;
+        out.last_ingest_at = last.as_deref().map(parse_ts);
+        for (col, target) in [("doc_source", 0usize), ("doc_container", 1usize)] {
+            let sql = format!(
+                "SELECT COALESCE({col}, ''), COUNT(DISTINCT {doc}) AS n {base} \
+                 GROUP BY 1 ORDER BY n DESC, 1 ASC LIMIT 50"
+            );
+            let mut stmt = db.prepare(&sql).map_err(err)?;
+            let rows = stmt
+                .query_map(refs.as_slice(), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })
+                .map_err(err)?;
+            let map: Vec<(String, usize)> = rows
+                .filter_map(|r| r.ok())
+                .map(|(k, n)| (k, n as usize))
+                .collect();
+            if target == 0 {
+                out.by_source = map;
+            } else {
+                out.by_container = map;
+            }
+        }
+        Ok(out)
     }
 
     /// Which of these rows' ids are already stored. One query per 512 ids, not per row.

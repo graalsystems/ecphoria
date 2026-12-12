@@ -53,7 +53,7 @@ prove isolation.
 
 ## Going further
 
-- **Put Claude in the loop:** connect via MCP (`/mcp`, 25 tools) — see [`docs/connect-claude.md`](../../docs/connect-claude.md).
+- **Put Claude in the loop:** connect via MCP (`/mcp`, 28 tools) — see [`docs/connect-claude.md`](../../docs/connect-claude.md).
 - **From code, no server:** the embedded facade (`crates/ecphoria-core/examples/embedded.rs`) — “the SQLite of agent memory”.
 - **A focused “Claude remembers across sessions” cut:** [`examples/claude-memory-demo`](../claude-memory-demo).
 - **Framework integrations:** `examples/{langchain-rag, crewai-with-ecphoria, autogen-with-ecphoria, multi-agent-support}`.

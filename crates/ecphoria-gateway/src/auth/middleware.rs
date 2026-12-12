@@ -71,15 +71,18 @@ impl Role {
 
     /// Method **and path** check. Identical to [`Self::allows_method`] except that `Service` may
     /// additionally `POST` to the read-only document retrieval routes: those are POST because they
-    /// carry a body (query, filters, principals), not because they write. Reader has no such
-    /// exception — it cannot POST at all today, so it cannot call any POST search route.
+    /// carry a body (query, filters, principals), not because they write. It may also `POST` the
+    /// MCP endpoint, whose JSON-RPC calls are POSTs; **which tools it may call there** is decided
+    /// per tool (`mcp::transport::READ_ONLY_TOOLS`), because the route cannot tell a read from a
+    /// write. Reader has no such exception — it cannot POST at all, so it cannot reach `/mcp`
+    /// (it may still `GET` the idle SSE stream) nor any POST search route.
     pub fn allows_request(&self, method: &Method, path: &str) -> bool {
         if self.allows_method(method) {
             return true;
         }
         *self == Role::Service
             && *method == Method::POST
-            && SERVICE_POST_PATHS.iter().any(|p| path.ends_with(p))
+            && (SERVICE_POST_PATHS.iter().any(|p| path.ends_with(p)) || path == "/mcp")
     }
 
     /// Check whether this role may access admin-only paths.
@@ -863,6 +866,12 @@ mod tests {
             assert!(!Role::Service.allows_request(&Method::POST, path), "{path}");
         }
         assert!(!Role::Service.allows_request(&Method::PUT, "/documents/search"));
+        // The MCP endpoint is POST-only JSON-RPC: a service key may reach it (its tools are gated
+        // per tool); a reader may not, and nothing else gains it.
+        assert!(Role::Service.allows_request(&Method::POST, "/mcp"));
+        assert!(!Role::Reader.allows_request(&Method::POST, "/mcp"));
+        assert!(!Role::Service.allows_request(&Method::POST, "/mcp/extra"));
+        assert!(!Role::Service.allows_request(&Method::PUT, "/mcp"));
         assert!(Role::Service.allows_request(&Method::GET, "/documents/stats"));
     }
 

@@ -1037,3 +1037,96 @@ async fn memory_watch_forwards_only_changes_the_view_permits() {
     // A role that may not assert principals sees nothing rather than everything.
     assert!(!visible!(Some(&reader), &as_a, f.open).await);
 }
+
+// ── Shared-mode search (grants) over REST ────────────────────────────────────────────────
+
+/// `shared: true` also searches the scopes of the users who granted the caller read access. A
+/// grant shares a user's memories, not the rows they restricted: a restricted memory of a grantor
+/// stays hidden through the REST route exactly as it does without `shared`.
+#[tokio::test]
+async fn shared_search_over_rest_never_surfaces_a_grantors_restricted_rows() {
+    let f = fx().await;
+    let grantor = MemoryScope {
+        tenant_id: "acme".into(),
+        user_id: Some("gor".into()),
+        agent_id: None,
+        session_id: None,
+    };
+    for (subject, text, acl) in [
+        ("g/open", "GRANTOR-OPEN pelican rota", None),
+        (
+            "g/mine",
+            "GRANTOR-SEALED-A pelican rota",
+            Some(vec![A.to_string()]),
+        ),
+        (
+            "g/nobody",
+            "GRANTOR-SEALED-NOBODY pelican rota",
+            Some(vec![]),
+        ),
+    ] {
+        let mut input = MemoryInput::new(grantor.clone(), text).with_subject(subject);
+        if let Some(a) = acl {
+            input = input.with_acl(a);
+        }
+        f.engine.memory_add(input).await.unwrap();
+    }
+    f.engine.grant_share("acme", "gee", "gor").await.unwrap();
+
+    let body = |principals: Option<serde_json::Value>, shared: bool| {
+        let mut b = serde_json::json!({
+            "query": "pelican rota", "user_id": "gee", "shared": shared, "k": 10
+        });
+        if let Some(p) = principals {
+            b["principals"] = p;
+        }
+        b
+    };
+    let search = |key: &'static str, b: serde_json::Value| {
+        let app = f.app.clone();
+        async move { http(&app, "POST", "/api/v1/memories/search", key, None, Some(b)).await }
+    };
+
+    // Without `shared` the grantor's rows are not even candidates.
+    let (s, out) = search(WRITER, body(None, false)).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    check("writer, not shared", "search", &out, &[], &["GRANTOR-"]);
+
+    // Shared, a caller with no principals: the open row only.
+    for key in [WRITER] {
+        let (s, out) = search(key, body(None, true)).await;
+        assert_eq!(s, StatusCode::OK, "{key}: {out}");
+        check(
+            "shared, no principals",
+            "search",
+            &out,
+            &["GRANTOR-OPEN"],
+            &["GRANTOR-SEALED-A", "GRANTOR-SEALED-NOBODY", A_ADDR],
+        );
+    }
+    // Shared, an admin key asserting `a`: the grantor's row restricted to `a` appears, the `[]`
+    // one and the ACL itself never do.
+    let (s, out) = search(ADMIN, body(Some(serde_json::json!([A])), true)).await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    check(
+        "shared, admin as a",
+        "search",
+        &out,
+        &["GRANTOR-OPEN", "GRANTOR-SEALED-A"],
+        &["GRANTOR-SEALED-NOBODY", A_ADDR],
+    );
+    // Shared, an admin key asserting someone else, and asserting nobody.
+    for p in [serde_json::json!(["user:b@x.fr"]), serde_json::json!([])] {
+        let (_, out) = search(ADMIN, body(Some(p), true)).await;
+        check(
+            "shared, admin as b",
+            "search",
+            &out,
+            &["GRANTOR-OPEN"],
+            &["GRANTOR-SEALED-A", "GRANTOR-SEALED-NOBODY", A_ADDR],
+        );
+    }
+    // A writer that tries to assert principals to widen a shared search is refused.
+    let (s, _) = search(WRITER, body(Some(serde_json::json!([A])), true)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+}

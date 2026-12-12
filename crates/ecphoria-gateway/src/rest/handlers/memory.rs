@@ -119,131 +119,6 @@ pub async fn memory_add(
 /// Maximum memories per bulk request — mirrors `MAX_INGEST_EVENTS` on the episodic path.
 const MAX_BATCH_MEMORIES: usize = 10_000;
 
-/// Ingest one Markdown document as independently-addressed sections.
-///
-/// POST /api/v1/documents { "path": "docs/runbook.md", "content": "# ...", "valid_from": "..." }
-///
-/// Chunking happens server-side deliberately: the removal sweep has to compare against what is
-/// already stored, so a client cannot do it correctly on its own. Re-posting the same `path`
-/// supersedes the sections whose text changed, confirms the rest, and expires any that vanished —
-/// so a `--watch` loop or a CI job can just re-post the file and get a correct timeline.
-///
-/// `valid_from` should be the commit date that produced this version. Without it the bi-temporal
-/// axis records when the importer ran rather than when the documentation changed.
-pub async fn document_ingest(
-    State(engine): State<Arc<EcphoriaEngine>>,
-    auth: Option<Extension<crate::auth::middleware::AuthContext>>,
-    tenant_header: Option<Extension<TenantHeader>>,
-    Json(req): Json<DocumentIngestRequest>,
-) -> Response {
-    metrics::counter!("ecphoria_rest_requests_total", "endpoint" => "document_ingest").increment(1);
-
-    if req.path.trim().is_empty() {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "MISSING_FIELD",
-            "path is required".into(),
-        );
-    }
-    if req.content.trim().is_empty() {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "MISSING_FIELD",
-            "content is required".into(),
-        );
-    }
-
-    let scope = scope_with_header(
-        &auth,
-        &tenant_header,
-        req.tenant_id.as_deref(),
-        req.user_id.as_deref(),
-        req.agent_id.as_deref(),
-        req.session_id.as_deref(),
-    );
-    let mut opts = ecphoria_core::ingest::chunk::ChunkOptions::default();
-    if let Some(n) = req.target_chars.filter(|n| *n > 0) {
-        opts.target_chars = n;
-        opts.max_chars = opts.max_chars.max(n * 2);
-    }
-
-    match engine
-        .document_ingest(
-            ecphoria_core::engine::DocumentIngest {
-                path: &req.path,
-                content: &req.content,
-                metadata: req
-                    .metadata
-                    .clone()
-                    .unwrap_or_else(|| serde_json::json!({})),
-                valid_from: req.valid_from,
-                project: req.project.as_deref(),
-            },
-            &scope,
-            &opts,
-        )
-        .await
-    {
-        Ok(r) => api_ok(serde_json::to_value(r).unwrap_or_default()),
-        Err(e) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "DOCUMENT_ERROR",
-            e.to_string(),
-        ),
-    }
-}
-
-/// Expire documents that vanished from a source repository.
-///
-/// POST /api/v1/documents/prune { "project": "platform", "keep_paths": ["platform/README.md", …] }
-///
-/// The per-document sweep in `POST /documents` only removes *sections* of a file it was given; a
-/// file deleted from the repository is simply never mentioned again, and silence cannot be told
-/// from "not imported this run". An importer that knows the full set closes that loop.
-pub async fn document_prune(
-    State(engine): State<Arc<EcphoriaEngine>>,
-    auth: Option<Extension<crate::auth::middleware::AuthContext>>,
-    tenant_header: Option<Extension<TenantHeader>>,
-    Json(req): Json<DocumentPruneRequest>,
-) -> Response {
-    metrics::counter!("ecphoria_rest_requests_total", "endpoint" => "document_prune").increment(1);
-    if req.project.trim().is_empty() {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "MISSING_FIELD",
-            "project is required".into(),
-        );
-    }
-    // An empty keep list would expire the project's entire documentation. That is almost certainly
-    // a client bug (a failed enumeration), not an intent, so refuse it rather than obey it.
-    if req.keep_paths.is_empty() {
-        return api_error(
-            StatusCode::BAD_REQUEST,
-            "MISSING_FIELD",
-            "keep_paths must not be empty — refusing to expire an entire project".into(),
-        );
-    }
-    let scope = scope_with_header(
-        &auth,
-        &tenant_header,
-        req.tenant_id.as_deref(),
-        req.user_id.as_deref(),
-        req.agent_id.as_deref(),
-        req.session_id.as_deref(),
-    );
-    match engine
-        .document_prune(&scope, &req.project, &req.keep_paths)
-        .await
-    {
-        Ok(expired) => api_ok(serde_json::json!({ "project": req.project, "expired": expired })),
-        Err(e) => api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "DOCUMENT_ERROR",
-            e.to_string(),
-        ),
-    }
-}
-
 /// Add many memories in one request — the bulk-import path for a document corpus.
 ///
 /// POST /api/v1/memories/batch { "memories": [ {...}, {...} ] }
@@ -1683,25 +1558,28 @@ pub async fn context_pack(
         Ok(v) => v,
         Err(r) => return r,
     };
+    match build_context_pack(&engine, &scope, &view, &req).await {
+        Ok(pack) => api_ok(pack),
+        Err(e) => memory_error(e),
+    }
+}
+
+/// The context pack of `req` for a caller with `view`: hybrid retrieval, split into memories and
+/// incidents, filtered by kind and allowed paths, cut to the token budget best-first. Shared by
+/// `POST /context-pack` and the MCP `context_pack` tool so the two cannot drift.
+pub(crate) async fn build_context_pack(
+    engine: &EcphoriaEngine,
+    scope: &ecphoria_core::memory::cognition::MemoryScope,
+    view: &ecphoria_core::memory::acl::AclView,
+    req: &ContextPackRequest,
+) -> Result<serde_json::Value, ecphoria_core::Error> {
     let filter = SearchFilter {
         project: req.project.clone(),
         ..Default::default()
     };
-    let hits = match engine
-        .memory_search_with_view(
-            &req.query,
-            &scope,
-            req.k.clamp(1, 200),
-            &filter,
-            None,
-            &view,
-        )
-        .await
-    {
-        Ok(hits) => hits,
-        Err(e) => return memory_error(e),
-    };
-
+    let hits = engine
+        .memory_search_with_view(&req.query, scope, req.k.clamp(1, 200), &filter, None, view)
+        .await?;
     let mut memories = Vec::new();
     let mut incidents = Vec::new();
     let mut spent = 0usize;
@@ -1727,7 +1605,7 @@ pub async fn context_pack(
         }
     }
 
-    api_ok(serde_json::json!({
+    Ok(serde_json::json!({
         "query": req.query,
         "memories": memories,
         "incidents": incidents,

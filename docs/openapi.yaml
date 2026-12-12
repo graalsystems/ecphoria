@@ -354,6 +354,66 @@ paths:
         '200': { description: '{ path, chunks, inserted, superseded, confirmed, removed }' }
         '422': { $ref: '#/components/responses/ValidationFailed' }
         '400': { description: missing path or content }
+  /api/v1/documents/batch:
+    post:
+      summary: Batch-ingest up to 500 documents with facets, ACL and metadata
+      description: >
+        Per-document failures are returned in errors; the rest of the batch is applied. Replicated through Raft. Writer or admin.
+      responses:
+        '200': { description: ok }
+        '400': { description: limit exceeded or invalid intent }
+        '403': { description: role not allowed }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+  /api/v1/documents/acl:
+    post:
+      summary: Change documents audience in place
+      description: >
+        acl null means unrestricted, [] means nobody. Takes effect at once. Writer or admin.
+      responses:
+        '200': { description: ok }
+        '400': { description: limit exceeded or invalid intent }
+        '403': { description: role not allowed }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+  /api/v1/documents/expire:
+    post:
+      summary: Expire documents by path
+      description: >
+        Writer or admin.
+      responses:
+        '200': { description: ok }
+        '400': { description: limit exceeded or invalid intent }
+        '403': { description: role not allowed }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+  /api/v1/documents/search:
+    post:
+      summary: ACL-filtered document search
+      description: >
+        k is capped at 20. Optional filters (sources, containers, langs, labels, modified_after, modified_before, path_prefix). Service or admin.
+      responses:
+        '200': { description: ok }
+        '400': { description: limit exceeded or invalid intent }
+        '403': { description: role not allowed }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+  /api/v1/documents/read:
+    post:
+      summary: Re-assemble one document, optionally one section
+      description: >
+        Unknown, filtered or view-denied documents are indistinguishable. Service or admin.
+      responses:
+        '200': { description: ok }
+        '400': { description: limit exceeded or invalid intent }
+        '403': { description: role not allowed }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
+  /api/v1/documents/stats:
+    get:
+      summary: Document counts by source and container
+      description: >
+        Not ACL-filtered.
+      responses:
+        '200': { description: ok }
+        '400': { description: limit exceeded or invalid intent }
+        '403': { description: role not allowed }
+        '422': { $ref: '#/components/responses/ValidationFailed' }
   /api/v1/documents/prune:
     post:
       summary: Expire the documents of a project that were not in the caller's latest import
@@ -370,6 +430,8 @@ paths:
               type: object
               required: [project, keep_paths]
               properties:
+                path_prefix: { type: string, description: Restrict the sweep to this prefix (required unless whole_project) }
+                whole_project: { type: boolean, default: false, description: Explicit intent to sweep the whole project }
                 project: { type: string }
                 keep_paths:
                   type: array

@@ -134,8 +134,17 @@ pub struct DocumentIngestRequest {
 #[derive(Debug, Deserialize)]
 pub struct DocumentPruneRequest {
     pub project: String,
-    /// Every document path the caller just imported. Anything else in the project is expired.
+    /// Every document path the caller just imported. Anything else in the project — or, with
+    /// `path_prefix`, anything else under that prefix — is expired.
     pub keep_paths: Vec<String>,
+    /// Only documents whose path starts with this prefix are candidates for expiry. Required
+    /// unless `whole_project` is `true`: a caller that prunes one container at a time sends a
+    /// partial `keep_paths` and must not expire the rest of the project.
+    #[serde(default)]
+    pub path_prefix: Option<String>,
+    /// Explicit intent that `keep_paths` is the project's *entire* document set.
+    #[serde(default)]
+    pub whole_project: bool,
     #[serde(default)]
     pub tenant_id: Option<String>,
     #[serde(default)]

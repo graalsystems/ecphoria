@@ -143,13 +143,15 @@ pub async fn require_leader_for_writes(
 /// fleet rather than piling them on the leader — a difference in where telemetry lands, not in
 /// replicated state.
 fn is_read_only_post(req: &Request) -> bool {
-    const READ_ONLY: [&str; 6] = [
+    const READ_ONLY: [&str; 8] = [
         "/query",  // SELECT-only, enforced by the SQL guard
         "/search", // semantic vector search
         "/embed-and-search",
         "/memories/search",
         "/context-pack",
         "/attachments/search-image",
+        "/documents/search", // hybrid retrieval over documents
+        "/documents/read",   // one document as Markdown
     ];
     if req.method() != axum::http::Method::POST {
         return false;
@@ -210,6 +212,8 @@ mod tests {
             "/memories/search",
             "/context-pack",
             "/attachments/search-image",
+            "/documents/search",
+            "/documents/read",
         ] {
             assert!(is_read_only_post(&post(path)), "{path} should be a read");
         }
@@ -228,6 +232,10 @@ mod tests {
             "/memories/link",
             "/documents",
             "/documents/prune",
+            "/documents/batch",
+            "/documents/acl",
+            "/documents/expire",
+            "/documents/search/extra",
             "/ingest",
             "/runs",
             "/agents/run",

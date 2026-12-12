@@ -20,6 +20,8 @@ use super::models::*;
 mod runtime;
 #[cfg(feature = "agentic")]
 pub use runtime::*;
+mod documents;
+pub use documents::*;
 mod memory;
 pub use memory::*;
 

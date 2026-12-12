@@ -17,3 +17,5 @@ pub use server::GatewayServer;
 
 #[cfg(test)]
 mod acl_leak_tests;
+#[cfg(test)]
+mod documents_api_tests;

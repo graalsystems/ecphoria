@@ -668,7 +668,12 @@ async fn import_git(url: &str, repo: &str, user: Option<&str>) -> anyhow::Result
         match client
             .post_json(
                 "/api/v1/documents/prune",
-                serde_json::json!({ "project": project, "keep_paths": imported_paths }),
+                serde_json::json!({
+                    "project": project,
+                    "keep_paths": imported_paths,
+                    // `imported_paths` is every document of this import: the whole project.
+                    "whole_project": true,
+                }),
             )
             .await
         {

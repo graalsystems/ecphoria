@@ -333,6 +333,41 @@ async fn call_tool(
     call_tool_as(engine, cluster, tenant, &caller, name, args).await
 }
 
+/// The tools a read-only key (`service`, and `reader` should one ever reach `/mcp`) may call: the
+/// reads that take the caller's view, so what they return is filtered by the principals the key
+/// asserted. Every other tool — SQL, events, state, sessions, every write — is refused.
+///
+/// Not on the list on purpose: `query` (SQL cannot assert principals, and reads episodic events
+/// that carry no ACL), `search` (semantic search over event vectors, no ACL), `get_state`,
+/// `embed`, `recall_session`.
+pub(crate) const READ_ONLY_TOOLS: &[&str] = &[
+    "search_documents",
+    "read_document",
+    "context_pack",
+    "search_memory",
+    "get_memories",
+    "memory_history",
+    "memory_provenance",
+    "memory_scopes",
+    "list_contradictions",
+    "graph_neighbors",
+    "graph_centrality",
+    "graph_path",
+    "graph_communities",
+];
+
+/// The `filters` argument of the document tools (same shape as the REST routes).
+fn document_filters(
+    args: &serde_json::Value,
+) -> Result<ecphoria_core::engine::DocumentFilters, String> {
+    match args.get("filters") {
+        None | Some(serde_json::Value::Null) => Ok(Default::default()),
+        Some(v) => serde_json::from_value::<crate::rest::handlers::FiltersIn>(v.clone())
+            .map(Into::into)
+            .map_err(|e| format!("invalid 'filters': {e}")),
+    }
+}
+
 async fn call_tool_as(
     engine: &EcphoriaEngine,
     cluster: Option<Arc<RwLock<ClusterCoordinator>>>,
@@ -341,7 +376,82 @@ async fn call_tool_as(
     name: &str,
     args: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    use crate::auth::middleware::Role;
+    if matches!(
+        caller.auth.map(|c| &c.role),
+        Some(Role::Service | Role::Reader)
+    ) && !READ_ONLY_TOOLS.contains(&name)
+    {
+        return Err(format!(
+            "tool '{name}' is not available to a read-only key (service or reader keys may call: {})",
+            READ_ONLY_TOOLS.join(", ")
+        ));
+    }
     match name {
+        "search_documents" => {
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .filter(|q| !q.trim().is_empty())
+                .ok_or("missing 'query' parameter")?;
+            let project = args
+                .get("project")
+                .and_then(|v| v.as_str())
+                .filter(|p| !p.trim().is_empty())
+                .ok_or("missing 'project' parameter")?;
+            let k = args.get("k").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+            let filters = document_filters(args)?;
+            // Documents live in the tenant-wide scope, whatever user/agent the arguments name.
+            let scope = MemoryScope::tenant(scoped_for(args, tenant).tenant_id);
+            let view = caller.view(engine, &scope.tenant_id, args)?;
+            engine
+                .document_search(&scope, project, query, k, &view, &filters)
+                .await
+                .map(|found| serde_json::to_value(found).unwrap_or_default())
+                .map_err(|e| e.to_string())
+        }
+
+        "read_document" => {
+            let project = args
+                .get("project")
+                .and_then(|v| v.as_str())
+                .filter(|p| !p.trim().is_empty())
+                .ok_or("missing 'project' parameter")?;
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .filter(|p| !p.trim().is_empty())
+                .ok_or("missing 'path' parameter")?;
+            let section = args.get("section").and_then(|v| v.as_str());
+            let filters = document_filters(args)?;
+            let scope = MemoryScope::tenant(scoped_for(args, tenant).tenant_id);
+            let view = caller.view(engine, &scope.tenant_id, args)?;
+            match engine
+                .document_read(&scope, project, path, section, &view, &filters)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                Some(doc) => Ok(serde_json::to_value(doc).unwrap_or_default()),
+                // Invisible and absent are one answer.
+                None => Err("document not found".into()),
+            }
+        }
+
+        "context_pack" => {
+            let mut req: crate::rest::models::ContextPackRequest =
+                serde_json::from_value(args.clone())
+                    .map_err(|e| format!("invalid arguments: {e}"))?;
+            if req.query.trim().is_empty() {
+                return Err("missing 'query' parameter".into());
+            }
+            req.principals = None; // read through the caller's view below, not a second time
+            let scope = scoped_for(args, tenant);
+            let view = caller.view(engine, &scope.tenant_id, args)?;
+            crate::rest::handlers::build_context_pack(engine, &scope, &view, &req)
+                .await
+                .map_err(|e| e.to_string())
+        }
+
         "query" => {
             let sql = args
                 .get("sql")

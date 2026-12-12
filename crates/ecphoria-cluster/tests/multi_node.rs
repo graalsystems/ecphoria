@@ -547,3 +547,154 @@ async fn three_node_cluster_replicates_runs() {
         let _ = raft.shutdown().await;
     }
 }
+
+/// Documents over Raft: the leader plans, the rows travel as `MemoryUpsert`, and every node
+/// applies them. An in-place permission change, a content-free ACL update and an expiry must
+/// leave every follower serving exactly what the leader serves.
+#[tokio::test]
+async fn three_node_cluster_replicates_documents() {
+    use ecphoria_core::engine::{DocumentBatchItem, DocumentFacetsIn, DocumentFilters};
+    use ecphoria_core::memory::cognition::MemoryScope;
+
+    const MD: &str =
+        "# Runbook\n\nIntro about the quorum lease.\n\n## Failover\n\nPromote the standby.\n";
+    let scope = MemoryScope::tenant("acme");
+    let item = |acl: Option<Vec<String>>, container: &str| DocumentBatchItem {
+        path: "c/1".into(),
+        content: MD.into(),
+        valid_from: None,
+        acl,
+        facets: DocumentFacetsIn {
+            source: Some("confluence".into()),
+            container: Some(container.into()),
+            ..Default::default()
+        },
+        metadata: serde_json::json!({}),
+    };
+    let who = |s: &str| vec![s.to_string()];
+
+    let router = Router::default();
+    let mut engines: BTreeMap<NodeId, Arc<EcphoriaEngine>> = BTreeMap::new();
+    let mut rafts: BTreeMap<NodeId, RaftHandle> = BTreeMap::new();
+    for id in 1..=3u64 {
+        let engine = inmem_engine().await;
+        let (log, sm) = Adaptor::new(MemStore::new(Some(engine.clone())));
+        let raft = Raft::new(
+            id,
+            raft_config(),
+            Factory {
+                router: router.clone(),
+            },
+            log,
+            sm,
+        )
+        .await
+        .unwrap();
+        router.register(id, raft.clone());
+        engines.insert(id, engine);
+        rafts.insert(id, raft);
+    }
+    let members: BTreeMap<NodeId, NodeInfo> = (1..=3u64)
+        .map(|id| {
+            (
+                id,
+                NodeInfo {
+                    addr: format!("mem://{id}"),
+                },
+            )
+        })
+        .collect();
+    rafts[&1].initialize(members).await.unwrap();
+    let mut leader = None;
+    for _ in 0..100 {
+        if let Some(l) = rafts[&1].metrics().borrow().current_leader {
+            leader = Some(l);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let leader = leader.expect("a leader should be elected");
+    let le = &engines[&leader];
+
+    let ship = |rows: Vec<_>| {
+        let raft = rafts[&leader].clone();
+        async move {
+            raft.client_write(AppRequest::MemoryUpsert { rows })
+                .await
+                .unwrap();
+        }
+    };
+    // What each node answers for a principal: (hits, container of the first hit).
+    let answer = |e: Arc<EcphoriaEngine>, p: &'static str| {
+        let scope = scope.clone();
+        async move {
+            let v = e.acl_view("acme", &[p.to_string()]);
+            let r = e
+                .document_search(&scope, "kb", "quorum", 10, &v, &DocumentFilters::default())
+                .await
+                .unwrap();
+            r.hits.len()
+        }
+    };
+    let converge = |want: Vec<(&'static str, usize)>| {
+        let engines = engines.clone();
+        async move {
+            for (id, e) in &engines {
+                let mut ok = false;
+                for _ in 0..100 {
+                    let mut all = true;
+                    for (p, n) in &want {
+                        if answer(e.clone(), p).await != *n {
+                            all = false;
+                        }
+                    }
+                    if all {
+                        ok = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                assert!(ok, "node {id} did not converge on {want:?}");
+            }
+        }
+    };
+
+    // 1. A new restricted document.
+    let plan = le
+        .document_plan_batch(&scope, "kb", None, vec![item(Some(who("user:a")), "ENG")])
+        .await
+        .unwrap();
+    assert!(plan.errors.is_empty());
+    ship(plan.groups.into_iter().flatten().collect()).await;
+    converge(vec![("user:a", 1), ("user:b", 0)]).await;
+
+    // 2. Same text, another audience and container: an in-place update, no vectors shipped.
+    let plan = le
+        .document_plan_batch(&scope, "kb", None, vec![item(Some(who("user:b")), "OPS")])
+        .await
+        .unwrap();
+    assert_eq!(plan.results[0].updated, 2);
+    ship(plan.groups.into_iter().flatten().collect()).await;
+    converge(vec![("user:a", 0), ("user:b", 1)]).await;
+
+    // 3. A permissions-only update.
+    let (rows, _) = le
+        .document_set_acl_plan(&scope, "kb", &[("c/1".into(), Some(who("user:c")))])
+        .await
+        .unwrap();
+    ship(rows).await;
+    converge(vec![("user:a", 0), ("user:b", 0), ("user:c", 1)]).await;
+
+    // 4. Expiry.
+    let (rows, n) = le
+        .document_expire_plan(&scope, "kb", &["c/1".into()])
+        .await
+        .unwrap();
+    assert_eq!(n, 2);
+    ship(rows).await;
+    converge(vec![("user:c", 0)]).await;
+
+    for raft in rafts.into_values() {
+        let _ = raft.shutdown().await;
+    }
+}

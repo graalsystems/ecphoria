@@ -374,6 +374,81 @@ pub fn list_tools() -> Vec<McpTool> {
                 "properties": { "as_of": {"type": "string", "description": "RFC3339 timestamp"} }
             }),
         },
+        McpTool {
+            name: "search_documents".into(),
+            description: "Search the document corpus (wiki pages, files) loaded into Ecphoria and return the best-matching SECTIONS, each with its document path, heading trail, an excerpt (at most 600 characters), the document title and the source URL. Use this first for any question a document might answer. Quote or paraphrase the excerpt and CITE the `url` of the hit so the reader can open the original. An excerpt is only a part of a section: call `read_document` with the hit's `path` (and `section`) when the excerpt is not enough to answer. Only documents the caller is allowed to see are searched; a document you cannot see is simply absent. Returns {mode, hits:[{path, section, ordinal, excerpt, score, title, url, source, container, modified_at}]}.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "What to look for, in natural language or keywords."},
+                    "project": {"type": "string", "description": "The document project (corpus) to search, e.g. 'kb'."},
+                    "k": {"type": "integer", "description": "Number of sections to return (default 5, at most 20).", "default": 5},
+                    "filters": {
+                        "type": "object",
+                        "description": "Optional narrowing. Every field is optional; lists match any of their values.",
+                        "properties": {
+                            "sources": {"type": "array", "items": {"type": "string"}, "description": "e.g. ['confluence']"},
+                            "containers": {"type": "array", "items": {"type": "string"}, "description": "e.g. a space key ['ENG']"},
+                            "langs": {"type": "array", "items": {"type": "string"}, "description": "e.g. ['fr']"},
+                            "labels": {"type": "array", "items": {"type": "string"}},
+                            "modified_after": {"type": "string", "description": "RFC 3339 instant, inclusive."},
+                            "modified_before": {"type": "string", "description": "RFC 3339 instant, exclusive."},
+                            "path_prefix": {"type": "string", "description": "Only documents whose path starts with this."}
+                        }
+                    },
+                    "principals": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Service and admin keys only: the principals (e.g. 'user:a@x.fr', 'group:<id>', 'org:all') of the person on whose behalf you search. Without it only unrestricted documents are visible. Any other key that sets it is refused."
+                    }
+                },
+                "required": ["query", "project"]
+            }),
+        },
+        McpTool {
+            name: "read_document".into(),
+            description: "Read one document, or one section of it, as Markdown, after `search_documents` found it. Pass the hit's `path` (and its `section` heading trail to read only that part). Returns {path, title, url, markdown, sections:[heading trails]}; CITE the `url`. A document that does not exist and a document the caller may not see give the same error. Use `sections` to navigate a long document, then read the section you need.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string", "description": "The document project (corpus), as given to search_documents."},
+                    "path": {"type": "string", "description": "The document path from a search hit."},
+                    "section": {"type": "string", "description": "Optional heading trail from a hit or from `sections`, e.g. 'Runbook > Failover'. Omit for the whole document."},
+                    "filters": {
+                        "type": "object",
+                        "description": "Optional: sources, containers, path_prefix. A document outside them is reported as not found.",
+                        "properties": {
+                            "sources": {"type": "array", "items": {"type": "string"}},
+                            "containers": {"type": "array", "items": {"type": "string"}},
+                            "path_prefix": {"type": "string"}
+                        }
+                    },
+                    "principals": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Service and admin keys only: the principals of the person on whose behalf you read. Without it only unrestricted documents are readable."
+                    }
+                },
+                "required": ["project", "path"]
+            }),
+        },
+        McpTool {
+            name: "context_pack".into(),
+            description: "Everything relevant to a task in ONE bounded answer: hybrid retrieval over stored memories, split into `memories` (what is true) and `incidents` (what went wrong), filtered by kind and by the files the task may touch, and cut to a token budget best-first. Use it to prime an agent before it starts work. For questions about wiki or file documents prefer `search_documents` + `read_document`, which return source URLs to cite. Only memories the caller may see are included.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "What the task is, in its own words."},
+                    "project": {"type": "string", "description": "Optional: restrict to one project."},
+                    "paths": {"type": "array", "items": {"type": "string"}, "description": "Files the task may touch; a memory that names paths is kept only if one matches."},
+                    "kinds": {"type": "array", "items": {"type": "string"}, "description": "Keep only these memory kinds (e.g. 'decision', 'incident')."},
+                    "budget_tokens": {"type": "integer", "description": "Hard ceiling on the answer in tokens (default 4000).", "default": 4000},
+                    "k": {"type": "integer", "description": "Candidates retrieved before the budget cut (default 20).", "default": 20},
+                    "principals": {"type": "array", "items": {"type": "string"}, "description": "Service and admin keys only: principals on whose behalf the pack is built."}
+                },
+                "required": ["query"]
+            }),
+        },
     ]
 }
 
@@ -394,8 +469,9 @@ mod tests {
     fn list_tools_returns_expected_count() {
         let tools = list_tools();
         // 6 core + 3 session + 6 memory + 2 graph + 6 cognition/graph-analytics (provenance,
-        // feedback, contradictions, centrality, path, communities).
-        assert_eq!(tools.len(), 25);
+        // feedback, contradictions, centrality, path, communities) + 3 documents
+        // (search_documents, read_document, context_pack).
+        assert_eq!(tools.len(), 28);
     }
 
     #[test]

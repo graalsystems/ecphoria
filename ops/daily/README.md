@@ -11,7 +11,7 @@ Idempotent, and it merges into `~/.claude/settings.json` rather than overwriting
 
 ## What you get
 
-**1. Your knowledge base, in every Claude Code session.** The MCP server exposes 25 tools —
+**1. Your knowledge base, in every Claude Code session.** The MCP server exposes 28 tools —
 `search_memory`, `add_memory`, `memory_history`, `memory_provenance`, the graph tools, and `query`
 for read-only SQL over `memories`. Ask a question in plain language and the answer comes from your
 own documentation, ADRs, closed tickets and resolved incidents.

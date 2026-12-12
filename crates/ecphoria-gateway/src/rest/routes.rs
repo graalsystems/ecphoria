@@ -196,6 +196,30 @@ pub fn router_with_engine_and_auth(
             "/documents/prune",
             axum::routing::post(handlers::document_prune),
         )
+        .route(
+            "/documents/batch",
+            axum::routing::post(handlers::documents_batch),
+        )
+        .route(
+            "/documents/acl",
+            axum::routing::post(handlers::documents_acl),
+        )
+        .route(
+            "/documents/expire",
+            axum::routing::post(handlers::documents_expire),
+        )
+        .route(
+            "/documents/search",
+            axum::routing::post(handlers::documents_search),
+        )
+        .route(
+            "/documents/read",
+            axum::routing::post(handlers::documents_read),
+        )
+        .route(
+            "/documents/stats",
+            axum::routing::get(handlers::documents_stats),
+        )
         // Static segment must be registered alongside `/memories/{id}` — axum prefers the literal.
         .route(
             "/memories/history",
