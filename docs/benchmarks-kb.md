@@ -415,7 +415,7 @@ stub that returns the query's generated vector, so no model is involved and **no
 recall below is *approximate-vs-exact nearest neighbour inside the reader's visible set*, not answer quality.
 
 Machine: 4 vCPU Intel Xeon @ 2.10 GHz, 15 GB RAM, ext4 on a virtual disk, shared with other processes
-(one run's timings include that noise). Code: the tree of this change, on top of commit `902e325` (build: `cargo build --release -p ecphoria-core --example kb_scale`). Raw outputs of every run are in
+(one run's timings include that noise). Code: the tree of this change, on top of commit `902e325`; the rows marked *after the fix* were measured on commit `31ea0e0` (build: `cargo build --release -p ecphoria-core --example kb_scale`). Raw outputs of every run are in
 the scratchpad `bench/` directory of the session that produced them; the lines below are copied from them.
 
 **Tiers: 200k and 1M sections ran. 3M did not**: at the measured 6 MB data directory per 1 000 sections it
@@ -512,9 +512,20 @@ After the fix, same corpus, same readers, same harness:
 | 200k | multilingual | 49.2 % | 207.1 ms | 237.9 ms | 267.7 ms | |
 | 200k | multilingual | 4.95 % | 97.7 ms | 144.8 ms | 179.1 ms | |
 | 200k | multilingual | 0.20 % | 242.2 ms | 278.7 ms | 302.1 ms | |
+| 1M | default | 48.6 % | 308.6 ms | 378.4 ms | 476.4 ms | 10.2 ms |
+| 1M | default | 4.89 % | 269.0 ms | 344.0 ms | 365.8 ms | 11.6 ms |
+| 1M | default | 0.19 % | 413.9 ms | 555.3 ms | 594.5 ms | 112.9 ms |
+| 1M | multilingual | 48.6 % | 406.4 ms | 516.2 ms | 595.6 ms | |
+| 1M | multilingual | 4.89 % | 359.9 ms | 458.1 ms | 474.3 ms | |
+| 1M | multilingual | 0.19 % | 456.4 ms | 575.3 ms | 625.3 ms | |
 
-The 1M tier is being measured again on the fixed code; until its rows are here, the 1M rows of the table
-above are the only 1M figures and they describe the code before the fix.
+The 1M rows come from a new ingest of the same generated corpus on the fixed code (700 sections/s, the
+same data directory size), 200 queries per reader under the default profile and 100 under the multilingual
+one. Against the first table the reader who sees half the corpus goes from 1 809 ms to 309 ms at the
+median. Five times the corpus costs about 2.5 times the latency for that reader (125 ms to 309 ms); the
+stages were timed at 200k only, so where the 1M time goes is not broken down here. Cold starts of these
+two 1M runs: 111.7 s right after the bulk load (77 500 rows re-read under the 120 s margin, lexical index
+kept) and 123.2 s when the profile changed (vector index loaded, 1 000 000 rows re-indexed).
 
 What is left, by stage, at 200k for the reader who sees half the corpus (40 queries, medians): FTS5
 candidates 9 ms, candidate re-read 40 ms (1 357 rows), in-process rescoring 31 ms, vector arm with its own
@@ -522,7 +533,8 @@ re-read 26 ms. The most selective reader is now the slowest (236 ms): its time i
 walk**, which has to visit many nodes to find ten the reader may see. An exact scan of the reader's few
 visible vectors would be faster there and is not implemented. The lexical examined-rows counter and a
 ceiling-hit count of 0 say the FTS5 arm never gave up on a selective reader at either size. Leak check on
-the fixed code: 6 000 hits per profile at 200k, 0 outside the reader's permissions.
+the fixed code: 6 000 hits per profile at 200k, 6 000 (default) and 3 000 (multilingual) at 1M, 0 outside
+the reader's permissions, 0 empty answers.
 
 ### Leak check
 
@@ -543,8 +555,9 @@ corpus and these readers; it is not a proof (see `docs/security.md`).
 | 1M | f32 | 0.953 | 0.997 | 0.993 | 327.2 ms | 2 744 MB |
 
 The vector arm's time in this table includes its candidate re-read and was measured before the fix described
-under *Search latency*; the recall figures do not depend on it (200k f32, re-measured after: 0.967 / 0.997 /
-1.000, vector arm p50 7.7 ms).
+under *Search latency*; the recall figures do not depend on it. Re-measured after, f32: 0.967 / 0.997 /
+1.000 at 200k with a vector arm p50 of 7.7 ms, and 0.953 / 0.997 / 0.993 at 1M with 10.2 ms (112.9 ms for
+the most selective reader). `f16` and `i8` were not run again, and never at 1M.
 
 `f16` costs about half a point of recall and saves 27 % of RSS and 45 % of the saved vector file; `i8`
 loses 18 points of recall at the least selective reader on this data and is not recommended unless memory

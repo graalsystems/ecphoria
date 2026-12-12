@@ -19,7 +19,7 @@ All notable changes to Ecphoria will be documented in this file.
 
 ### Performance
 
-- *(search)* The candidate re-read (`get_active_by_ids`) no longer carries the caller's ACL in its SQL and passes the wanted ids as one joined parameter. With `acl_set IN (<the caller's sets>)` in the statement DuckDB stopped using the key and evaluated the list on every row: re-reading six candidates took 300 ms for a caller holding a thousand sets, 2 ms without. The permission check is unchanged: every row read is checked against the ACL it carries. Hybrid search p50 on the synthetic 200k corpus: 440 ms to 125 ms (`docs/benchmarks-kb.md`).
+- *(search)* The candidate re-read (`get_active_by_ids`) no longer carries the caller's ACL in its SQL and passes the wanted ids as one joined parameter. With `acl_set IN (<the caller's sets>)` in the statement DuckDB stopped using the key and evaluated the list on every row: re-reading six candidates took 300 ms for a caller holding a thousand sets, 2 ms without. The permission check is unchanged: every row read is checked against the ACL it carries. Hybrid search p50 on the synthetic corpus, for the reader who sees half of it: 440 ms to 125 ms at 200k sections, 1 809 ms to 309 ms at 1M (`docs/benchmarks-kb.md`).
 - *(memory)* Index entries no longer carry a copy of the content or metadata (it is read from DuckDB on a hit); `memory_index_search` reads its candidates with one query instead of one per hit.
 
 ### Documentation
