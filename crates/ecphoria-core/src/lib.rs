@@ -13,6 +13,7 @@ pub mod rerank;
 /// Agent-runtime substrate: run types (always — they are the Raft wire format), plus the ledger
 /// and driver seams behind the `agentic` feature.
 pub mod runtime;
+pub(crate) mod sqlite;
 pub mod storage;
 
 pub use config::CoreConfig;

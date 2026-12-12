@@ -172,7 +172,7 @@ impl LexicalIndex {
         }
         .map_err(|e| crate::Error::Storage(format!("failed to open lexical index: {e}")))?;
 
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
+        crate::sqlite::open_in_wal(&conn)
             .map_err(|e| crate::Error::Storage(format!("failed to init lexical index: {e}")))?;
 
         let version: i64 = conn
