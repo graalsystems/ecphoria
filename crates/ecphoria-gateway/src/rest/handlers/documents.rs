@@ -106,6 +106,7 @@ fn project_problem(project: &Option<String>, problems: &mut Vec<String>) -> Stri
 /// `MemoryUpsert` — a superseded or expired section is the same row with another `state`, an
 /// in-place ACL or facet change is the same row id with new fields — so the log format is
 /// untouched.
+#[allow(clippy::result_large_err)] // `Response` is what every handler returns on refusal.
 async fn write_groups(
     engine: &EcphoriaEngine,
     cluster: Cluster,
