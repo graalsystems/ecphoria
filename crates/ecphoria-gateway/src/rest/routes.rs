@@ -72,11 +72,16 @@ pub fn router_with_engine_and_auth(
         .route("/health", axum::routing::get(handlers::health))
         .route("/ready", axum::routing::get(handlers::ready))
         // Self-contained admin console (public; authenticates to the API with an operator-supplied key).
-        .route("/ui", axum::routing::get(handlers::admin_ui))
+        .route("/ui", axum::routing::get(super::ui::admin_ui))
+        // The deployment theme (`[ui] theme_css`): public like the page itself, 404 when unset.
+        .route("/ui/theme.css", axum::routing::get(super::ui::theme_css))
         .route(
             "/",
             axum::routing::get(|| async { axum::response::Redirect::permanent("/ui") }),
         )
+        .layer(axum::Extension(Arc::new(
+            super::ui::UiAssets::from_config_lenient(&config.ui),
+        )))
         .with_state(engine.clone());
 
     // Opt-in public read-only publish (unauthenticated). Only mounted when explicitly enabled; the
@@ -667,6 +672,77 @@ mod publish_tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    async fn get(app: &Router, uri: &str) -> (StatusCode, Option<String>, String) {
+        let resp = app
+            .clone()
+            .oneshot(HttpRequest::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let ct = resp
+            .headers()
+            .get("content-type")
+            .map(|v| v.to_str().unwrap().to_string());
+        let body = axum::body::to_bytes(resp.into_body(), 4 << 20)
+            .await
+            .unwrap();
+        (status, ct, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    #[tokio::test]
+    async fn ui_theme_route_is_404_unless_configured() {
+        let app = router_with_engine(seed_engine().await);
+        let (st, _, _) = get(&app, "/ui/theme.css").await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let (st, ct, page) = get(&app, "/ui").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(ct.as_deref(), Some("text/html; charset=utf-8"));
+        assert!(page.contains("--g-background"), "graal css is in the page");
+        assert!(
+            !page.contains("data-theme="),
+            "no data-theme when unconfigured"
+        );
+        assert!(!page.contains("/ui/theme.css"));
+    }
+
+    #[tokio::test]
+    async fn ui_theme_route_serves_the_configured_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("theme.css");
+        let css = "[data-theme=\"acme\"]{--g-primary:oklch(0.6 0.2 30)}\n";
+        std::fs::write(&f, css).unwrap();
+        let cfg = crate::server::GatewayConfig {
+            // Auth on: the page and its theme stay public, like `/ui` itself.
+            auth_enabled: true,
+            ui: super::super::ui::UiConfig {
+                theme_css: Some(f.to_string_lossy().into_owned()),
+                theme_id: Some("acme".into()),
+            },
+            ..Default::default()
+        };
+        let auth = crate::auth::middleware::AuthState::new(vec!["k".into()], None, 0);
+        let app = router_with_engine_and_auth(seed_engine().await, Some(auth), None, None, &cfg);
+        let (st, ct, body) = get(&app, "/ui/theme.css").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(ct.as_deref(), Some("text/css; charset=utf-8"));
+        assert_eq!(body, css);
+        let (_, _, page) = get(&app, "/ui").await;
+        assert!(page.contains("<html lang=\"en\" data-theme=\"acme\">"));
+        assert!(page.contains("href=\"/ui/theme.css\""));
+        // Neither route adds a CSP (nor widens one): the page relies on none.
+        let resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/ui/theme.css")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(resp.headers().get("content-security-policy").is_none());
     }
 
     #[tokio::test]

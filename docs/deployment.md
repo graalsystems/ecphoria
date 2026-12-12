@@ -268,6 +268,20 @@ All optional; empty / `0` / `false` means "off / use default". Comma-separated l
 | `gateway.oidc.role_claim` | `ECPHORIA_GATEWAY__OIDC__ROLE_CLAIM` | `roles` | JWT claim carrying RBAC roles |
 | `gateway.pg_tls.cert_path` / `key_path` | `ECPHORIA_GATEWAY__PG_TLS__CERT_PATH` / `..__KEY_PATH` | | PEM cert+key enabling TLS on the PG-wire listener (encrypts the password = API key in transit) |
 
+### Admin console theme
+
+The embedded console at `/ui` is styled by the graal design system (`graal-standalone.css`, baked into the
+binary; regenerate it with `scripts/sync-graal-css.sh`). It is dark by default; `data-mode="light"` on `<html>`
+switches it. A deployment can give it its own look with a top-level `[ui]` section (not under `[gateway]`):
+
+| Setting | Env Var | Default | Description |
+|---------|---------|---------|-------------|
+| `ui.theme_css` | `ECPHORIA_UI__THEME_CSS` | | Path to a CSS file built by `graal-theme build` (a `[data-theme="<id>"]` block). Read once at startup and served at `GET /ui/theme.css` (404 when unset); the page links it after the default stylesheet |
+| `ui.theme_id` | `ECPHORIA_UI__THEME_ID` | | Theme id set as `data-theme` on `<html>` (`[A-Za-z0-9_-]`, max 64). Must match the block in `theme_css` |
+
+A theme file that cannot be read, or an id with other characters, stops the server at startup. `/ui` and
+`/ui/theme.css` are public like the page itself; the theme adds no script and no CSP.
+
 ### Storage
 
 | Setting | Env Var | Default | Description |

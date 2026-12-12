@@ -105,6 +105,10 @@ pub struct GatewayConfig {
     /// The tenant whose published memories are exposed when `publish_enabled` (default `"default"`).
     #[serde(default)]
     pub publish_tenant: Option<String>,
+    /// Admin console theming (the top-level `[ui]` section, not `[gateway.ui]`; the server binary
+    /// copies it here). See [`crate::rest::ui`].
+    #[serde(skip)]
+    pub ui: crate::rest::ui::UiConfig,
 }
 
 impl std::fmt::Debug for GatewayConfig {
@@ -125,6 +129,7 @@ impl std::fmt::Debug for GatewayConfig {
             .field("rate_limit_per_key", &self.rate_limit_per_key)
             .field("oidc_enabled", &self.oidc.enabled)
             .field("audit_db_path", &self.audit_db_path)
+            .field("ui", &self.ui)
             .finish()
     }
 }
@@ -163,6 +168,7 @@ impl Default for GatewayConfig {
             cdc_sink_url: None,
             publish_enabled: false,
             publish_tenant: None,
+            ui: crate::rest::ui::UiConfig::default(),
         }
     }
 }
@@ -234,6 +240,9 @@ impl GatewayServer {
         prometheus: Option<PrometheusHandle>,
         coordinator: Option<Arc<tokio::sync::RwLock<ClusterCoordinator>>>,
     ) -> Result<Self> {
+        // A mistyped `[ui]` theme must stop the server, not silently serve the default look.
+        crate::rest::ui::UiAssets::load(&config.ui).map_err(crate::Error::Rest)?;
+
         // ── Secure-by-default guard ──────────────────────────────────
         // A memory engine holds personal data by construction; an unauthenticated server
         // listening on a non-loopback interface is an open read/write database on the network.
