@@ -291,6 +291,8 @@ impl Ecphoria for EcphoriaGrpcService {
             mem_type: None,
             valid_from: None,
             project: None,
+            acl: None,
+            facets: Default::default(),
         };
         let added = self
             .engine

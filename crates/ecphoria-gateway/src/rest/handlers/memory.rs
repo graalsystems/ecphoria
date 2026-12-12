@@ -78,6 +78,8 @@ pub async fn memory_add(
         mem_type: req.mem_type,
         valid_from: req.valid_from,
         project: req.project,
+        acl: None,
+        facets: Default::default(),
     };
 
     // Cluster mode: run cognition on the leader to materialize the change-set, then replicate it
@@ -302,6 +304,8 @@ pub async fn memory_add_batch(
             mem_type: m.mem_type,
             valid_from: None,
             project: m.project,
+            acl: None,
+            facets: Default::default(),
         })
         .collect();
 
@@ -380,6 +384,18 @@ pub async fn grant_create(
     Json(req): Json<MemoryGrantRequest>,
 ) -> Response {
     metrics::counter!("ecphoria_rest_requests_total", "endpoint" => "grant_create").increment(1);
+    // A grant lets one user read another's memories, so it is an administrative act. Without this
+    // check any Writer or Agent key could grant itself access to anybody's memories. (Auth
+    // disabled = dev mode = trusted, like every other check here.)
+    if let Some(Extension(ctx)) = &auth {
+        if !ctx.role.allows_admin_path() {
+            return api_error(
+                StatusCode::FORBIDDEN,
+                "ADMIN_REQUIRED",
+                "creating a memory grant requires the admin role".into(),
+            );
+        }
+    }
     let tenant = auth
         .as_ref()
         .and_then(|Extension(c)| c.tenant_id.clone())
@@ -1270,6 +1286,8 @@ pub async fn memory_propose(
         mem_type: req.mem_type,
         valid_from: req.valid_from,
         project: req.project,
+        acl: None,
+        facets: Default::default(),
     };
     match engine.memory_propose(input).await {
         Ok(memory) => api_ok(serde_json::json!({
@@ -1427,6 +1445,8 @@ pub async fn memory_upsert_by_external_id(
         mem_type: req.mem_type,
         valid_from: req.valid_from,
         project: req.project,
+        acl: None,
+        facets: Default::default(),
     };
     match engine.memory_add(input).await {
         Ok(added) => api_ok(serde_json::json!({
@@ -1601,4 +1621,51 @@ fn pack_item(memory: &ecphoria_core::memory::cognition::Memory, score: f32) -> s
             .cloned()
             .unwrap_or_else(|| serde_json::json!({})),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::middleware::{AuthContext, Role};
+
+    fn ctx(role: Role) -> Option<Extension<AuthContext>> {
+        Some(Extension(AuthContext {
+            identity: "k".into(),
+            role,
+            agent_id: None,
+            tenant_id: Some("acme".into()),
+        }))
+    }
+
+    async fn grant_as(role: Option<Role>) -> StatusCode {
+        let engine = Arc::new(
+            EcphoriaEngine::new(ecphoria_core::CoreConfig::default())
+                .await
+                .unwrap(),
+        );
+        let resp = grant_create(
+            State(engine),
+            role.and_then(ctx),
+            Json(MemoryGrantRequest {
+                grantee_user_id: "mallory".into(),
+                grantor_user_id: "alice".into(),
+            }),
+        )
+        .await;
+        resp.status()
+    }
+
+    #[tokio::test]
+    async fn grant_create_requires_admin() {
+        for role in [Role::Writer, Role::Agent, Role::Reader, Role::Service] {
+            assert_eq!(
+                grant_as(Some(role.clone())).await,
+                StatusCode::FORBIDDEN,
+                "{role:?}"
+            );
+        }
+        assert_eq!(grant_as(Some(Role::Admin)).await, StatusCode::OK);
+        // Auth disabled (dev mode): trusted.
+        assert_eq!(grant_as(None).await, StatusCode::OK);
+    }
 }

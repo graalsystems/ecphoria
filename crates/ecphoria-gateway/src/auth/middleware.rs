@@ -30,6 +30,10 @@ pub enum Role {
     Writer,
     Reader,
     Agent,
+    /// Read-only, plus the right to assert caller principals (`principals` body field or
+    /// `X-Ecphoria-Principals`) for ACL-filtered retrieval. For a trusted server-side integration
+    /// that has already authenticated the end user.
+    Service,
 }
 
 impl Role {
@@ -40,6 +44,7 @@ impl Role {
             "writer" => Some(Self::Writer),
             "reader" => Some(Self::Reader),
             "agent" => Some(Self::Agent),
+            "service" => Some(Self::Service),
             _ => None,
         }
     }
@@ -52,7 +57,9 @@ impl Role {
                 *method,
                 Method::GET | Method::HEAD | Method::OPTIONS | Method::POST | Method::PUT
             ),
-            Role::Reader => matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS),
+            Role::Reader | Role::Service => {
+                matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+            }
             // Agent has the same method access as Writer — scoping is per agent_id,
             // enforced in handlers.
             Role::Agent => matches!(
@@ -62,10 +69,58 @@ impl Role {
         }
     }
 
+    /// Method **and path** check. Identical to [`Self::allows_method`] except that `Service` may
+    /// additionally `POST` to the read-only document retrieval routes: those are POST because they
+    /// carry a body (query, filters, principals), not because they write. Reader has no such
+    /// exception — it cannot POST at all today, so it cannot call any POST search route.
+    pub fn allows_request(&self, method: &Method, path: &str) -> bool {
+        if self.allows_method(method) {
+            return true;
+        }
+        *self == Role::Service
+            && *method == Method::POST
+            && SERVICE_POST_PATHS.iter().any(|p| path.ends_with(p))
+    }
+
     /// Check whether this role may access admin-only paths.
     pub fn allows_admin_path(&self) -> bool {
         matches!(self, Role::Admin)
     }
+}
+
+/// Read-only routes a `Service` key may `POST` to (suffix match, so it holds under any nesting).
+const SERVICE_POST_PATHS: &[&str] = &["/documents/search", "/documents/read"];
+
+/// Why an API-key config entry was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiKeyError {
+    /// The role after `:` is not one of admin / writer / reader / agent / service.
+    UnknownRole(String),
+    /// A `sha256:` key whose digest is not 64 hex characters.
+    MalformedDigest,
+}
+
+impl std::fmt::Display for ApiKeyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownRole(r) => write!(
+                f,
+                "unknown role `{r}` (expected admin, writer, reader, agent or service)"
+            ),
+            Self::MalformedDigest => write!(f, "malformed `sha256:` digest (need 64 hex digits)"),
+        }
+    }
+}
+
+/// Validate every `api_keys` entry. Called at server start so a typo in a role (`...:servce`)
+/// stops the process instead of silently granting something. The error never contains the secret.
+pub fn validate_api_keys(entries: &[String]) -> Result<(), String> {
+    for (i, entry) in entries.iter().enumerate() {
+        if let Err(e) = parse_api_key(entry) {
+            return Err(format!("api_keys[{i}]: {e}"));
+        }
+    }
+    Ok(())
 }
 
 /// What an API key grants — its tenant scope (or none) and role.
@@ -105,8 +160,9 @@ fn hex_to_digest(s: &str) -> Option<KeyDigest> {
 /// `<key>` is either the plaintext secret (hashed here, at load) or `sha256:<64-hex>` — the
 /// SHA-256 of the secret — so config files never store a credential at rest. Returns `None`
 /// for a `sha256:` entry with malformed hex: it must be skipped (fail-closed), never silently
-/// downgraded to a plaintext key.
-fn parse_api_key(entry: &str) -> Option<(KeyDigest, ApiKeyInfo)> {
+/// downgraded to a plaintext key. An **unknown role** is an error too (it used to fall back to
+/// Writer, which turned a typo into write access).
+fn parse_api_key(entry: &str) -> Result<(KeyDigest, ApiKeyInfo), ApiKeyError> {
     let (secret, info) = match entry.split_once('@') {
         None => (
             entry,
@@ -117,7 +173,11 @@ fn parse_api_key(entry: &str) -> Option<(KeyDigest, ApiKeyInfo)> {
         ),
         Some((key, rest)) => {
             let (tenant, role) = match rest.split_once(':') {
-                Some((t, r)) => (t, Role::from_str_loose(r).unwrap_or(Role::Writer)),
+                Some((t, r)) => (
+                    t,
+                    Role::from_str_loose(r)
+                        .ok_or_else(|| ApiKeyError::UnknownRole(r.to_string()))?,
+                ),
                 None => (rest, Role::Writer),
             };
             (
@@ -130,10 +190,10 @@ fn parse_api_key(entry: &str) -> Option<(KeyDigest, ApiKeyInfo)> {
         }
     };
     let digest = match secret.strip_prefix("sha256:") {
-        Some(hex) => hex_to_digest(hex)?,
+        Some(hex) => hex_to_digest(hex).ok_or(ApiKeyError::MalformedDigest)?,
         None => digest_key(secret),
     };
-    Some((digest, info))
+    Ok((digest, info))
 }
 
 /// Shared authentication state for the middleware.
@@ -197,10 +257,12 @@ impl AuthState {
         let mut keys: Vec<(KeyDigest, ApiKeyInfo)> = Vec::with_capacity(api_keys.len());
         for entry in &api_keys {
             match parse_api_key(entry) {
-                Some(parsed) => keys.push(parsed),
-                // Fail closed: a malformed sha256: digest must not become a usable plaintext key.
-                None => tracing::warn!(
-                    "ignoring malformed `sha256:` API-key entry (bad hex digest) — it will NOT authenticate"
+                Ok(parsed) => keys.push(parsed),
+                // Fail closed: a refused entry never authenticates. `GatewayServer::start` runs
+                // `validate_api_keys` first, so in a running server this is unreachable.
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "ignoring invalid API-key entry — it will NOT authenticate"
                 ),
             }
         }
@@ -482,7 +544,7 @@ pub async fn require_auth(
     };
 
     // ── RBAC: check method permission ────────────────────────────
-    if !auth_ctx.role.allows_method(req.method()) {
+    if !auth_ctx.role.allows_request(req.method(), req.uri().path()) {
         return Err(deny(
             StatusCode::FORBIDDEN,
             &auth_ctx.identity,
@@ -680,7 +742,13 @@ mod tests {
 
     #[test]
     fn all_roles_are_distinct() {
-        let roles = [Role::Admin, Role::Writer, Role::Reader, Role::Agent];
+        let roles = [
+            Role::Admin,
+            Role::Writer,
+            Role::Reader,
+            Role::Agent,
+            Role::Service,
+        ];
         for (i, a) in roles.iter().enumerate() {
             for (j, b) in roles.iter().enumerate() {
                 if i == j {
@@ -715,6 +783,8 @@ mod tests {
         assert_eq!(Role::from_str_loose("Writer"), Some(Role::Writer));
         assert_eq!(Role::from_str_loose("reader"), Some(Role::Reader));
         assert_eq!(Role::from_str_loose("agent"), Some(Role::Agent));
+        assert_eq!(Role::from_str_loose("service"), Some(Role::Service));
+        assert_eq!(Role::from_str_loose("SERVICE"), Some(Role::Service));
         assert_eq!(Role::from_str_loose("unknown"), None);
     }
 
@@ -749,6 +819,91 @@ mod tests {
         assert!(!Role::Writer.allows_admin_path());
         assert!(!Role::Reader.allows_admin_path());
         assert!(!Role::Agent.allows_admin_path());
+        assert!(!Role::Service.allows_admin_path());
+    }
+
+    #[test]
+    fn service_is_exactly_as_read_only_as_reader_plus_document_retrieval() {
+        for m in [
+            Method::GET,
+            Method::HEAD,
+            Method::OPTIONS,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+        ] {
+            // Bare method check (also what gRPC uses): identical to Reader.
+            assert_eq!(
+                Role::Service.allows_method(&m),
+                Role::Reader.allows_method(&m),
+                "{m}"
+            );
+        }
+        // The only extra: POST on the read-only document retrieval routes.
+        for path in ["/documents/search", "/api/v1/documents/read"] {
+            assert!(Role::Service.allows_request(&Method::POST, path), "{path}");
+            assert!(!Role::Reader.allows_request(&Method::POST, path), "{path}");
+            assert!(!Role::Writer.allows_request(&Method::DELETE, path));
+        }
+        for path in [
+            "/documents",
+            "/documents/prune",
+            "/documents/acl",
+            "/documents/batch",
+            "/documents/expire",
+            "/memories",
+            "/memories/search",
+            "/memories/grants",
+            "/search",
+            "/query",
+            "/ingest",
+            "/admin/backup",
+        ] {
+            assert!(!Role::Service.allows_request(&Method::POST, path), "{path}");
+        }
+        assert!(!Role::Service.allows_request(&Method::PUT, "/documents/search"));
+        assert!(Role::Service.allows_request(&Method::GET, "/documents/stats"));
+    }
+
+    #[test]
+    fn unknown_api_key_role_is_rejected_not_defaulted_to_writer() {
+        assert_eq!(
+            parse_api_key("k@acme:servce").unwrap_err(),
+            ApiKeyError::UnknownRole("servce".into())
+        );
+        assert_eq!(
+            parse_api_key("k@acme:").unwrap_err(),
+            ApiKeyError::UnknownRole(String::new())
+        );
+        assert_eq!(
+            parse_api_key("sha256:zz@acme:reader").unwrap_err(),
+            ApiKeyError::MalformedDigest
+        );
+        let (_, info) = parse_api_key("k@acme:service").unwrap();
+        assert_eq!(info.role, Role::Service);
+        // Unchanged shorthands.
+        assert_eq!(parse_api_key("k").unwrap().1.role, Role::Writer);
+        assert_eq!(parse_api_key("k@acme").unwrap().1.role, Role::Writer);
+
+        assert!(validate_api_keys(&["a@t:reader".into(), "b@t:service".into()]).is_ok());
+        let e = validate_api_keys(&["a@t:reader".into(), "b@t:root".into()]).unwrap_err();
+        assert!(e.contains("api_keys[1]") && e.contains("root"), "{e}");
+        assert!(!e.contains("b@"), "must not echo the entry: {e}");
+    }
+
+    #[tokio::test]
+    async fn service_key_authenticates_with_its_role() {
+        let state = AuthState::new(vec!["sk_svc@acme:service".into()], None, 0);
+        let c = state.authenticate("sk_svc").await.unwrap();
+        assert_eq!(c.role, Role::Service);
+        assert_eq!(c.tenant_id.as_deref(), Some("acme"));
+    }
+
+    #[tokio::test]
+    async fn invalid_key_entry_never_authenticates() {
+        let state = AuthState::new(vec!["sk_typo@acme:servce".into()], None, 0);
+        assert!(state.authenticate("sk_typo").await.is_none());
     }
 
     #[tokio::test]

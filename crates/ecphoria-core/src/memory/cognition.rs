@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use uuid::Uuid;
 
+use super::acl::{acl_set_id, normalize_principals, AclRegistry, AclView, DocFacets};
 use super::semantic::SemanticEntry;
 
 /// The scope a memory belongs to. Memories are matched (for dedup, contradiction and
@@ -157,6 +158,17 @@ pub struct Memory {
     /// and what makes cross-project search impossible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// Access-control list: `None` = unrestricted, `Some(list)` = visible only to callers holding
+    /// one of these principals (`Some([])` = visible to nobody). See [`super::acl`].
+    ///
+    /// Persisted as an interned set id (`memories.acl_set`); hydrated from the registry on read.
+    /// `Memory` serialises as a map, so these two trailing fields are wire-compatible with rows
+    /// replicated before they existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acl: Option<Vec<String>>,
+    /// Filterable document facets (source / container / language / modified date).
+    #[serde(default, skip_serializing_if = "DocFacets::is_empty")]
+    pub facets: DocFacets,
 }
 
 fn default_mem_type() -> String {
@@ -184,6 +196,8 @@ impl Memory {
             metadata: serde_json::json!({}),
             mem_type: default_mem_type(),
             project: None,
+            acl: None,
+            facets: DocFacets::default(),
         }
     }
 
@@ -373,6 +387,10 @@ pub struct MemoryInput {
     pub valid_from: Option<DateTime<Utc>>,
     /// Project this memory belongs to (see [`Memory::project`]).
     pub project: Option<String>,
+    /// Access-control list (see [`Memory::acl`]); `None` = unrestricted.
+    pub acl: Option<Vec<String>>,
+    /// Document facets (see [`Memory::facets`]).
+    pub facets: DocFacets,
 }
 
 impl MemoryInput {
@@ -388,7 +406,22 @@ impl MemoryInput {
             mem_type: None,
             valid_from: None,
             project: None,
+            acl: None,
+            facets: DocFacets::default(),
         }
+    }
+
+    /// Restrict this memory to callers holding one of `principals` (normalised: sorted,
+    /// de-duplicated). An empty list means visible to nobody.
+    pub fn with_acl(mut self, principals: Vec<String>) -> Self {
+        self.acl = Some(normalize_principals(&principals));
+        self
+    }
+
+    /// Attach filterable document facets.
+    pub fn with_facets(mut self, facets: DocFacets) -> Self {
+        self.facets = facets;
+        self
     }
 
     /// Attribute this memory to a project, so a query can narrow to it (see [`Memory::project`]).
@@ -774,6 +807,8 @@ pub struct MemoryStore {
     /// Tenants for which the per-tenant SQL views already exist (see `query_sql`) — avoids the
     /// catalog write on every scoped read.
     tenant_views_created: dashmap::DashSet<String>,
+    /// Interned ACL sets (mirror of `memory_acl_sets`).
+    acl: AclRegistry,
 }
 
 impl std::fmt::Debug for MemoryStore {
@@ -793,10 +828,13 @@ impl Default for MemoryStore {
 impl MemoryStore {
     const DEFAULT_READ_POOL_SIZE: usize = 4;
 
+    /// Index of the column appended after `SELECT_COLS` when the embedding is loaded too.
+    const EMBEDDING_COL: usize = 24;
+
     const SELECT_COLS: &'static str = "id, tenant_id, user_id, agent_id, session_id, subject, \
          content, importance, valid_from::VARCHAR, valid_to::VARCHAR, state, supersedes, \
          source_event_ids, version, created_at::VARCHAR, updated_at::VARCHAR, metadata::VARCHAR, \
-         mem_type, project";
+         mem_type, project, acl_set, doc_source, doc_container, doc_lang, doc_modified::VARCHAR";
 
     /// Create an in-memory store (testing).
     pub fn new() -> Self {
@@ -829,15 +867,34 @@ impl MemoryStore {
             read_pool.push(Mutex::new(conn));
         }
 
-        Ok(Self {
+        let store = Self {
             write_db: Arc::new(Mutex::new(write_conn)),
             read_pool,
             read_next: AtomicUsize::new(0),
             tenant_views_created: dashmap::DashSet::new(),
-        })
+            acl: AclRegistry::new(),
+        };
+        store.reload_acl_sets()?;
+        Ok(store)
     }
 
     fn init_schema(conn: &Connection) -> crate::Result<()> {
+        Self::init_schema_with(conn, Self::MIGRATIONS)
+    }
+
+    /// Base table + the given migrations. A failed migration is an error: opening a store on a
+    /// half-migrated schema would fail later, per query, far from the cause.
+    fn init_schema_with(
+        conn: &Connection,
+        migrations: &[super::migrations::Migration],
+    ) -> crate::Result<()> {
+        Self::create_base_table(conn)?;
+        super::migrations::run_migrations(conn, "memory_schema_migrations", migrations)?;
+        Self::post_migration_indexes(conn);
+        Ok(())
+    }
+
+    fn create_base_table(conn: &Connection) -> crate::Result<()> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS memories (
                 id               VARCHAR PRIMARY KEY,
@@ -860,13 +917,19 @@ impl MemoryStore {
                 embedding        JSON
             );",
         )
-        .map_err(|e| crate::Error::Storage(format!("failed to create memories table: {e}")))?;
+        .map_err(|e| crate::Error::Storage(format!("failed to create memories table: {e}")))
+    }
 
-        // Versioned migrations (ordered, applied-once, recorded in memory_schema_migrations).
-        let _ = super::migrations::run_migrations(
-            conn,
-            "memory_schema_migrations",
-            &[
+    fn post_migration_indexes(conn: &Connection) {
+        let _ = conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(tenant_id, user_id, agent_id);
+             CREATE INDEX IF NOT EXISTS idx_memories_subject ON memories(subject);
+             CREATE INDEX IF NOT EXISTS idx_memories_state ON memories(state);",
+        );
+    }
+
+    /// Versioned migrations (ordered, applied-once, recorded in `memory_schema_migrations`).
+    const MIGRATIONS: &'static [super::migrations::Migration] = &[
                 super::migrations::Migration {
                     version: 1,
                     // Memory typing (episodic / semantic / procedural).
@@ -961,24 +1024,39 @@ impl MemoryStore {
                             WHERE kind IS NULL AND metadata IS NOT NULL;
                           CREATE INDEX IF NOT EXISTS idx_memories_kind ON memories(tenant_id, kind);",
                 },
-            ],
-        );
-
-        let _ = conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(tenant_id, user_id, agent_id);
-             CREATE INDEX IF NOT EXISTS idx_memories_subject ON memories(subject);
-             CREATE INDEX IF NOT EXISTS idx_memories_state ON memories(state);",
-        );
-
-        Ok(())
-    }
+                super::migrations::Migration {
+                    version: 8,
+                    // Access control + document facets.
+                    //
+                    // `acl_set` points at an interned principal list (`memory_acl_sets`); `NULL`
+                    // means unrestricted. The set id is content-addressed (see `memory::acl`), so
+                    // every node derives the same id from the same principals and replication
+                    // never has to agree on a counter. `doc_*` are the filterable facets of a
+                    // document-derived memory.
+                    sql: "ALTER TABLE memories ADD COLUMN IF NOT EXISTS acl_set BIGINT;
+                          ALTER TABLE memories ADD COLUMN IF NOT EXISTS doc_source VARCHAR;
+                          ALTER TABLE memories ADD COLUMN IF NOT EXISTS doc_container VARCHAR;
+                          ALTER TABLE memories ADD COLUMN IF NOT EXISTS doc_lang VARCHAR;
+                          ALTER TABLE memories ADD COLUMN IF NOT EXISTS doc_modified TIMESTAMPTZ;
+                          CREATE TABLE IF NOT EXISTS memory_acl_sets (
+                            tenant_id  VARCHAR NOT NULL,
+                            set_id     BIGINT NOT NULL,
+                            principals JSON NOT NULL,
+                            PRIMARY KEY (tenant_id, set_id)
+                          );
+                          CREATE INDEX IF NOT EXISTS idx_memories_acl ON memories(tenant_id, acl_set);
+                          CREATE INDEX IF NOT EXISTS idx_memories_doc ON memories(tenant_id, doc_source, doc_container);",
+                },
+    ];
 
     fn read_conn(&self) -> parking_lot::MutexGuard<'_, Connection> {
         let idx = self.read_next.fetch_add(1, Ordering::Relaxed) % self.read_pool.len();
         self.read_pool[idx].lock()
     }
 
-    fn parse_memory(row: &duckdb::Row<'_>) -> duckdb::Result<Memory> {
+    /// Parse a `SELECT_COLS` row. The ACL set id is returned beside the memory because turning it
+    /// into principals needs the registry (see [`Self::hydrate`]).
+    fn parse_memory(row: &duckdb::Row<'_>) -> duckdb::Result<(Memory, Option<i64>)> {
         let id_str: String = row.get(0)?;
         let importance: f64 = row.get(7)?;
         let valid_from: String = row.get(8)?;
@@ -991,7 +1069,10 @@ impl MemoryStore {
         let updated_at: String = row.get(15)?;
         let metadata_str: Option<String> = row.get(16).ok().flatten();
 
-        Ok(Memory {
+        // Strict on purpose: a read error here must drop the row, not make it unrestricted.
+        let acl_set: Option<i64> = row.get::<_, Option<i64>>(19)?;
+        let doc_modified: Option<String> = row.get::<_, Option<String>>(23).ok().flatten();
+        let memory = Memory {
             id: Uuid::parse_str(&id_str).unwrap_or_else(|_| Uuid::nil()),
             scope: MemoryScope {
                 tenant_id: row.get::<_, String>(1).unwrap_or_else(|_| "default".into()),
@@ -1023,7 +1104,90 @@ impl MemoryStore {
                 .get::<_, String>(17)
                 .unwrap_or_else(|_| "semantic".to_string()),
             project: row.get::<_, Option<String>>(18).ok().flatten(),
-        })
+            acl: None,
+            facets: DocFacets {
+                source: row.get::<_, Option<String>>(20).ok().flatten(),
+                container: row.get::<_, Option<String>>(21).ok().flatten(),
+                lang: row.get::<_, Option<String>>(22).ok().flatten(),
+                modified_at: doc_modified.as_deref().map(parse_ts),
+            },
+        };
+        Ok((memory, acl_set))
+    }
+
+    /// Fill `memory.acl` from the registry using the row's set id.
+    ///
+    /// A row that names a set the registry does not know (a `memory_acl_sets` row lost to
+    /// corruption or a partial restore) is restricted to **nobody**, never unrestricted: `acl`
+    /// being `None` means "everyone may read", so an unknown set must not hydrate to `None`.
+    fn hydrate(&self, mut memory: Memory, acl_set: Option<i64>) -> Memory {
+        if let Some(id) = acl_set {
+            memory.acl = match self.acl.principals(&memory.scope.tenant_id, id) {
+                Some(p) => Some(p.to_vec()),
+                None => {
+                    tracing::error!(
+                        memory_id = %memory.id,
+                        acl_set = id,
+                        "memory names an unknown ACL set; treating it as visible to nobody"
+                    );
+                    Some(Vec::new())
+                }
+            };
+        }
+        memory
+    }
+
+    /// Persist (if new) and register the ACL set of `m`, returning the id to store in
+    /// `memories.acl_set`. Derived from `Memory.acl` alone, so a follower applying a replicated
+    /// row computes the same id as the leader without having seen the original request.
+    fn intern_acl(&self, db: &Connection, m: &Memory) -> crate::Result<Option<i64>> {
+        let Some(principals) = &m.acl else {
+            return Ok(None);
+        };
+        let normalized = normalize_principals(principals);
+        let id = acl_set_id(&normalized);
+        if !self.acl.contains(&m.scope.tenant_id, id) {
+            let json = serde_json::to_string(&normalized).unwrap_or_else(|_| "[]".into());
+            db.execute(
+                "INSERT INTO memory_acl_sets (tenant_id, set_id, principals) \
+                 VALUES (?, ?, ?::JSON) ON CONFLICT DO NOTHING",
+                duckdb::params![m.scope.tenant_id, id, json],
+            )
+            .map_err(|e| crate::Error::Ingest(format!("persist acl set: {e}")))?;
+            self.acl.register(&m.scope.tenant_id, &normalized);
+        }
+        Ok(Some(id))
+    }
+
+    /// (Re)load the registry from `memory_acl_sets`.
+    fn reload_acl_sets(&self) -> crate::Result<()> {
+        let db = self.write_db.lock();
+        let mut stmt = db
+            .prepare("SELECT tenant_id, principals::VARCHAR FROM memory_acl_sets")
+            .map_err(|e| crate::Error::Storage(format!("load acl sets: {e}")))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| crate::Error::Storage(format!("load acl sets: {e}")))?;
+        self.acl.clear();
+        for r in rows {
+            let (tenant, json) =
+                r.map_err(|e| crate::Error::Storage(format!("load acl sets: {e}")))?;
+            let principals: Vec<String> = serde_json::from_str(&json)
+                .map_err(|e| crate::Error::Storage(format!("corrupt acl set: {e}")))?;
+            self.acl.register(&tenant, &principals);
+        }
+        Ok(())
+    }
+
+    /// The ACL registry (read side: `allowed_sets`, `principals`).
+    pub fn acl_registry(&self) -> &AclRegistry {
+        &self.acl
+    }
+
+    /// Resolve what a caller holding `principals` may see within `tenant`. No principals means
+    /// only unrestricted rows.
+    pub fn acl_view(&self, tenant: &str, principals: &[String]) -> AclView {
+        AclView::Allowed(self.acl.allowed_sets(tenant, principals))
     }
 
     /// Run a scoped SELECT and parse results into memories.
@@ -1040,7 +1204,10 @@ impl MemoryStore {
         let rows = stmt
             .query_map(refs.as_slice(), Self::parse_memory)
             .map_err(|e| crate::Error::Query(e.to_string()))?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows
+            .filter_map(|r| r.ok())
+            .map(|(m, set)| self.hydrate(m, set))
+            .collect())
     }
 
     /// Insert a memory, optionally persisting its embedding for index rebuild.
@@ -1060,14 +1227,16 @@ impl MemoryStore {
         };
         let embedding_json = embedding.map(|e| serde_json::to_string(e).unwrap_or_default());
         let metadata_str = serde_json::to_string(&memory.metadata).unwrap_or_else(|_| "{}".into());
+        let acl_set = self.intern_acl(&db, memory)?;
 
         db.execute(
             "INSERT OR IGNORE INTO memories
              (id, tenant_id, user_id, agent_id, session_id, subject, content, importance,
               valid_from, valid_to, state, supersedes, source_event_ids, version,
-              created_at, updated_at, metadata, mem_type, embedding, project, kind)
+              created_at, updated_at, metadata, mem_type, embedding, project, kind, acl_set, doc_source, doc_container, doc_lang, doc_modified)
              VALUES (?,?,?,?,?,?,?,?, ?::TIMESTAMPTZ,?::TIMESTAMPTZ,?,?,?,?, \
-                     ?::TIMESTAMPTZ,?::TIMESTAMPTZ,?::JSON,?,?::JSON,?,?)",
+                     ?::TIMESTAMPTZ,?::TIMESTAMPTZ,?::JSON,?,?::JSON,?,?, \
+                     ?,?,?,?,?::TIMESTAMPTZ)",
             duckdb::params![
                 memory.id.to_string(),
                 memory.scope.tenant_id,
@@ -1090,6 +1259,11 @@ impl MemoryStore {
                 embedding_json,
                 memory.project,
                 fact_kind_of(memory),
+                acl_set,
+                memory.facets.source.clone(),
+                memory.facets.container.clone(),
+                memory.facets.lang.clone(),
+                memory.facets.modified_at.map(|t| t.to_rfc3339()),
             ],
         )
         .map_err(|e| crate::Error::Ingest(format!("insert memory: {e}")))?;
@@ -1120,13 +1294,15 @@ impl MemoryStore {
         };
         let embedding_json = embedding.map(|e| serde_json::to_string(e).unwrap_or_default());
         let metadata_str = serde_json::to_string(&memory.metadata).unwrap_or_else(|_| "{}".into());
+        let acl_set = self.intern_acl(&db, memory)?;
         db.execute(
             "INSERT OR REPLACE INTO memories
              (id, tenant_id, user_id, agent_id, session_id, subject, content, importance,
               valid_from, valid_to, state, supersedes, source_event_ids, version,
-              created_at, updated_at, metadata, mem_type, embedding, project, kind)
+              created_at, updated_at, metadata, mem_type, embedding, project, kind, acl_set, doc_source, doc_container, doc_lang, doc_modified)
              VALUES (?,?,?,?,?,?,?,?, ?::TIMESTAMPTZ,?::TIMESTAMPTZ,?,?,?,?, \
-                     ?::TIMESTAMPTZ,?::TIMESTAMPTZ,?::JSON,?,?::JSON,?,?)",
+                     ?::TIMESTAMPTZ,?::TIMESTAMPTZ,?::JSON,?,?::JSON,?,?, \
+                     ?,?,?,?,?::TIMESTAMPTZ)",
             duckdb::params![
                 memory.id.to_string(),
                 memory.scope.tenant_id,
@@ -1149,6 +1325,11 @@ impl MemoryStore {
                 embedding_json,
                 memory.project,
                 fact_kind_of(memory),
+                acl_set,
+                memory.facets.source.clone(),
+                memory.facets.container.clone(),
+                memory.facets.lang.clone(),
+                memory.facets.modified_at.map(|t| t.to_rfc3339()),
             ],
         )
         .map_err(|e| crate::Error::Ingest(format!("upsert memory: {e}")))?;
@@ -1194,9 +1375,10 @@ impl MemoryStore {
                     "INSERT OR REPLACE INTO memories
                      (id, tenant_id, user_id, agent_id, session_id, subject, content, importance,
                       valid_from, valid_to, state, supersedes, source_event_ids, version,
-                      created_at, updated_at, metadata, mem_type, embedding, project, kind)
+                      created_at, updated_at, metadata, mem_type, embedding, project, kind, acl_set, doc_source, doc_container, doc_lang, doc_modified)
                      VALUES (?,?,?,?,?,?,?,?, ?::TIMESTAMPTZ,?::TIMESTAMPTZ,?,?,?,?, \
-                             ?::TIMESTAMPTZ,?::TIMESTAMPTZ,?::JSON,?,?::JSON,?,?)",
+                             ?::TIMESTAMPTZ,?::TIMESTAMPTZ,?::JSON,?,?::JSON,?,?, \
+                     ?,?,?,?,?::TIMESTAMPTZ)",
                 )
                 .map_err(|e| crate::Error::Ingest(format!("prepare error: {e}")))?;
             for row in rows {
@@ -1219,6 +1401,7 @@ impl MemoryStore {
                     .map(|e| serde_json::to_string(e).unwrap_or_default());
                 let metadata_str =
                     serde_json::to_string(&memory.metadata).unwrap_or_else(|_| "{}".into());
+                let acl_set = self.intern_acl(&db, memory)?;
                 stmt.execute(duckdb::params![
                     memory.id.to_string(),
                     memory.scope.tenant_id,
@@ -1241,6 +1424,11 @@ impl MemoryStore {
                     embedding_json,
                     memory.project,
                     fact_kind_of(memory),
+                    acl_set,
+                    memory.facets.source.clone(),
+                    memory.facets.container.clone(),
+                    memory.facets.lang.clone(),
+                    memory.facets.modified_at.map(|t| t.to_rfc3339()),
                 ])
                 .map_err(|e| crate::Error::Ingest(format!("insert memory: {e}")))?;
             }
@@ -1329,6 +1517,11 @@ impl MemoryStore {
                         "embedding",
                         "project",
                         "kind",
+                        "acl_set",
+                        "doc_source",
+                        "doc_container",
+                        "doc_lang",
+                        "doc_modified",
                     ],
                 )
                 .map_err(|e| crate::Error::Ingest(format!("memories appender: {e}")))?;
@@ -1345,6 +1538,7 @@ impl MemoryStore {
                             .join(","),
                     )
                 };
+                let acl_set = self.intern_acl(&db, m)?;
                 appender
                     .append_row(duckdb::params![
                         m.id.to_string(),
@@ -1370,6 +1564,11 @@ impl MemoryStore {
                             .map(|e| serde_json::to_string(e).unwrap_or_default()),
                         m.project.clone(),
                         fact_kind_of(m),
+                        acl_set,
+                        m.facets.source.clone(),
+                        m.facets.container.clone(),
+                        m.facets.lang.clone(),
+                        ts_opt(m.facets.modified_at),
                     ])
                     .map_err(|e| crate::Error::Ingest(format!("append memory: {e}")))?;
             }
@@ -1878,6 +2077,13 @@ impl MemoryStore {
             "DELETE FROM memory_edges WHERE tenant_id = ?",
             duckdb::params![tenant],
         );
+        // ACL sets hold principals (emails): erasure takes them too.
+        db.execute(
+            "DELETE FROM memory_acl_sets WHERE tenant_id = ?",
+            duckdb::params![tenant],
+        )
+        .map_err(|e| crate::Error::State(format!("delete acl sets by tenant: {e}")))?;
+        self.acl.clear_tenant(tenant);
         Ok(ids)
     }
 
@@ -2483,10 +2689,27 @@ impl MemoryStore {
             }
         };
         let list = columns.join(", ");
+        // The interned ACL sets travel with the rows that point at them. A snapshot taken before
+        // migration 8 has no such table (and no restricted rows): the live sets are just cleared.
+        let snapshot_has_acl_sets = db
+            .prepare("SELECT name FROM pragma_table_info('snap.memory_acl_sets')")
+            .and_then(|mut st| {
+                st.query_map([], |r| r.get::<_, String>(0))
+                    .map(|r| r.count())
+            })
+            .map(|n| n > 0)
+            .unwrap_or(false);
+        let acl_copy = if snapshot_has_acl_sets {
+            "INSERT INTO memory_acl_sets SELECT tenant_id, set_id, principals FROM snap.memory_acl_sets;"
+        } else {
+            ""
+        };
         let swap = format!(
             "BEGIN TRANSACTION;
              DELETE FROM memories;
              INSERT INTO memories ({list}) SELECT {list} FROM snap.memories;
+             DELETE FROM memory_acl_sets;
+             {acl_copy}
              COMMIT;"
         );
         if let Err(e) = db.execute_batch(&swap) {
@@ -2495,7 +2718,8 @@ impl MemoryStore {
             return Err(crate::Error::Storage(format!("memory restore swap: {e}")));
         }
         let _ = db.execute_batch("DETACH snap");
-        Ok(())
+        drop(db);
+        self.reload_acl_sets()
     }
 
     /// Columns present in **both** the live `memories` table and the attached `snap.memories`,
@@ -2545,12 +2769,13 @@ impl MemoryStore {
             .map_err(|e| crate::Error::Query(e.to_string()))?;
         let rows = stmt
             .query_map([], |row| {
-                let memory = Self::parse_memory(row)?;
-                // SELECT_COLS ends at `project` (index 18), so the appended embedding is 19.
+                let (memory, acl_set) = Self::parse_memory(row)?;
+                let memory = self.hydrate(memory, acl_set);
+                // SELECT_COLS ends at `doc_modified` (index 23), so the appended embedding is 24.
                 // Getting this wrong is silent: `query_map` rows that fail to parse are dropped by
                 // the caller's `filter_map(Result::ok)`, so the vector index would simply rebuild
                 // empty on restart with no error anywhere.
-                let emb_str: String = row.get(19)?;
+                let emb_str: String = row.get(Self::EMBEDDING_COL)?;
                 let embedding: Vec<f32> = serde_json::from_str(&emb_str).unwrap_or_default();
                 Ok((memory, embedding))
             })
@@ -2576,7 +2801,10 @@ impl MemoryStore {
         let rows = stmt
             .query_map([limit as i64], Self::parse_memory)
             .map_err(|e| crate::Error::Query(e.to_string()))?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows
+            .filter_map(|r| r.ok())
+            .map(|(m, set)| self.hydrate(m, set))
+            .collect())
     }
 
     /// Load just the persisted embedding for a memory id (None if absent/null). Used to preserve
@@ -2931,6 +3159,382 @@ mod tests {
         let loaded = store.load_active_with_embeddings().await.unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].1, vec![0.1, 0.2, 0.3]);
+    }
+
+    // ── ACL + facets (migration 8) ───────────────────────────────────────
+
+    fn tenant_scope() -> MemoryScope {
+        MemoryScope::tenant("acme")
+    }
+
+    fn doc_facets() -> DocFacets {
+        DocFacets {
+            source: Some("confluence".into()),
+            container: Some("ENG".into()),
+            lang: Some("fr".into()),
+            modified_at: Some(
+                DateTime::parse_from_rfc3339("2026-11-30T10:00:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc),
+            ),
+        }
+    }
+
+    fn restricted(content: &str, acl: Option<Vec<String>>) -> Memory {
+        let mut m = Memory::new(tenant_scope(), content);
+        m.acl = acl;
+        m.facets = doc_facets();
+        m
+    }
+
+    fn eng() -> Vec<String> {
+        vec!["user:a@x.fr".to_string(), "group:eng".to_string()]
+    }
+
+    fn column_names(conn: &Connection, table: &str) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+            .unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect()
+    }
+
+    const NEW_COLUMNS: [&str; 5] = [
+        "acl_set",
+        "doc_source",
+        "doc_container",
+        "doc_lang",
+        "doc_modified",
+    ];
+
+    #[test]
+    fn migration_8_applies_on_a_fresh_store() {
+        let store = MemoryStore::new();
+        let db = store.write_db.lock();
+        let cols = column_names(&db, "memories");
+        for c in NEW_COLUMNS {
+            assert!(cols.iter().any(|x| x == c), "missing {c}: {cols:?}");
+        }
+        assert_eq!(
+            column_names(&db, "memory_acl_sets"),
+            vec!["tenant_id", "set_id", "principals"]
+        );
+        let v: i64 = db
+            .query_row(
+                "SELECT MAX(version) FROM memory_schema_migrations",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v, 8);
+    }
+
+    #[tokio::test]
+    async fn migration_8_upgrades_a_store_created_at_v7() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mem.duckdb");
+        let id = Uuid::new_v4();
+        {
+            // A database exactly as release v7 left it: base table + migrations 1..=7 only.
+            let conn = Connection::open(&path).unwrap();
+            MemoryStore::init_schema_with(&conn, &MemoryStore::MIGRATIONS[..7]).unwrap();
+            assert!(!column_names(&conn, "memories").contains(&"acl_set".to_string()));
+            conn.execute(
+                "INSERT INTO memories (id, tenant_id, content, valid_from, created_at, updated_at, \
+                 embedding) VALUES (?, 'acme', 'written before acls', now(), now(), now(), '[0.5,0.5]')",
+                [id.to_string()],
+            )
+            .unwrap();
+        }
+        let store = MemoryStore::open(&path, 2).unwrap();
+        {
+            let db = store.write_db.lock();
+            let cols = column_names(&db, "memories");
+            for c in NEW_COLUMNS {
+                assert!(cols.iter().any(|x| x == c), "missing {c}");
+            }
+        }
+        // The old row is untouched, unrestricted, and still carries its embedding.
+        let old = store.get(id).await.unwrap().unwrap();
+        assert_eq!(old.content, "written before acls");
+        assert!(old.acl.is_none());
+        assert!(old.facets.is_empty());
+        assert_eq!(store.load_active_with_embeddings().await.unwrap().len(), 1);
+        // And the upgraded store accepts restricted rows.
+        let m = restricted("new", Some(eng()));
+        store.insert(&m, None).await.unwrap();
+        assert_eq!(
+            store.get(m.id).await.unwrap().unwrap().acl,
+            Some(eng_sorted())
+        );
+    }
+
+    fn eng_sorted() -> Vec<String> {
+        normalize_principals(&eng())
+    }
+
+    #[test]
+    fn a_failing_migration_fails_store_initialisation() {
+        let conn = Connection::open_in_memory().unwrap();
+        let migrations = [super::super::migrations::Migration {
+            version: 1,
+            sql: "ALTER TABLE no_such_table ADD COLUMN x VARCHAR;",
+        }];
+        let err = MemoryStore::init_schema_with(&conn, &migrations).unwrap_err();
+        assert!(err.to_string().contains("migration v1"), "{err}");
+    }
+
+    #[test]
+    fn open_fails_when_the_schema_cannot_be_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.duckdb");
+        {
+            // `memories` exists but is the wrong kind of object for ALTER TABLE: a VIEW.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE VIEW memories AS SELECT 1 AS id;")
+                .unwrap();
+        }
+        assert!(MemoryStore::open(&path, 1).is_err());
+    }
+
+    #[tokio::test]
+    async fn acl_and_facets_roundtrip_through_every_write_path() {
+        let store = MemoryStore::new();
+
+        // insert
+        let a = restricted("via insert", Some(eng()));
+        store.insert(&a, None).await.unwrap();
+        // upsert_raw (the Raft apply path: this store never saw the original request)
+        let b = restricted("via upsert_raw", Some(vec!["org:all".into()]));
+        store.upsert_raw(&b, None).await.unwrap();
+        // upsert_raw_batch: brand-new rows take the Appender, existing rows INSERT OR REPLACE.
+        let c = restricted("via appender", Some(vec![]));
+        let d = restricted("via appender, unrestricted", None);
+        let mut b2 = b.clone();
+        b2.acl = Some(vec!["group:hr".into()]);
+        b2.facets.container = Some("HR".into());
+        store
+            .upsert_raw_batch(&[
+                MemoryRow {
+                    memory: c.clone(),
+                    embedding: None,
+                },
+                MemoryRow {
+                    memory: d.clone(),
+                    embedding: None,
+                },
+                MemoryRow {
+                    memory: b2.clone(),
+                    embedding: None,
+                },
+            ])
+            .await
+            .unwrap();
+
+        let ga = store.get(a.id).await.unwrap().unwrap();
+        assert_eq!(ga.acl, Some(eng_sorted()));
+        assert_eq!(ga.facets, doc_facets());
+        let gc = store.get(c.id).await.unwrap().unwrap();
+        assert_eq!(
+            gc.acl,
+            Some(vec![]),
+            "[] must stay [] (nobody), not become null"
+        );
+        assert_eq!(gc.facets, doc_facets());
+        let gd = store.get(d.id).await.unwrap().unwrap();
+        assert_eq!(gd.acl, None, "null must stay null (unrestricted)");
+        assert_eq!(gd.facets, doc_facets());
+        // The replaced row took its new ACL and facets.
+        let gb = store.get(b.id).await.unwrap().unwrap();
+        assert_eq!(gb.acl, Some(vec!["group:hr".to_string()]));
+        assert_eq!(gb.facets.container.as_deref(), Some("HR"));
+
+        // The same data comes back through the listing paths (they share `query_memories`).
+        let listed = store.list_active(&tenant_scope(), 10).await.unwrap();
+        assert_eq!(listed.len(), 4);
+        assert!(listed.iter().any(|m| m.id == c.id && m.acl == Some(vec![])));
+
+        // `acl_set` is the content-addressed id, shared by rows with equal principals.
+        let db = store.write_db.lock();
+        let set: i64 = db
+            .query_row(
+                "SELECT acl_set FROM memories WHERE id = ?",
+                [a.id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(set, acl_set_id(&eng()));
+        let unrestricted: Option<i64> = db
+            .query_row(
+                "SELECT acl_set FROM memories WHERE id = ?",
+                [d.id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unrestricted, None);
+    }
+
+    #[tokio::test]
+    async fn acl_sets_survive_a_restart_and_are_interned_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mem.duckdb");
+        let (x, y) = (
+            restricted("x", Some(eng())),
+            // Same principals, different order + a duplicate: the same set.
+            restricted(
+                "y",
+                Some(vec![
+                    "group:eng".into(),
+                    "user:a@x.fr".into(),
+                    "group:eng".into(),
+                ]),
+            ),
+        );
+        {
+            let store = MemoryStore::open(&path, 1).unwrap();
+            store.insert(&x, None).await.unwrap();
+            store.insert(&y, None).await.unwrap();
+            let n: i64 = store
+                .write_db
+                .lock()
+                .query_row("SELECT COUNT(*) FROM memory_acl_sets", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 1, "equal principal sets share one row");
+        }
+        let store = MemoryStore::open(&path, 1).unwrap();
+        assert_eq!(
+            store.get(x.id).await.unwrap().unwrap().acl,
+            Some(eng_sorted())
+        );
+        assert_eq!(
+            store.get(y.id).await.unwrap().unwrap().acl,
+            Some(eng_sorted())
+        );
+        // The registry was reloaded from disk: the caller's allowed sets resolve.
+        let view = store.acl_view("acme", &["group:eng".to_string()]);
+        assert!(view.permits(Some(acl_set_id(&eng()))));
+        assert!(!store
+            .acl_view("acme", &["group:other".to_string()])
+            .permits(Some(acl_set_id(&eng()))));
+        assert!(store.acl_view("acme", &[]).permits(None));
+        assert!(!store
+            .acl_view("acme", &[])
+            .permits(Some(acl_set_id(&eng()))));
+        assert!(!store
+            .acl_view("globex", &["group:eng".to_string()])
+            .permits(Some(acl_set_id(&eng()))));
+    }
+
+    #[tokio::test]
+    async fn a_row_naming_an_unknown_acl_set_is_visible_to_nobody() {
+        // `acl: None` means "everyone may read". A row whose set went missing from
+        // `memory_acl_sets` must therefore never hydrate to `None`.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mem.duckdb");
+        let x = restricted("x", Some(eng()));
+        {
+            let store = MemoryStore::open(&path, 1).unwrap();
+            store.insert(&x, None).await.unwrap();
+            store
+                .write_db
+                .lock()
+                .execute("DELETE FROM memory_acl_sets", [])
+                .unwrap();
+        }
+        let store = MemoryStore::open(&path, 1).unwrap();
+        let read = store.get(x.id).await.unwrap().unwrap();
+        assert_eq!(read.acl, Some(Vec::new()), "fail closed, not unrestricted");
+        assert!(!store
+            .acl_view("acme", &eng())
+            .permits(Some(acl_set_id(&eng()))));
+    }
+
+    #[tokio::test]
+    async fn embedding_is_still_loaded_after_the_new_columns() {
+        // `load_active_with_embeddings` reads the embedding by position; a wrong index makes every
+        // row fail to parse and the vector index silently rebuilds empty.
+        let store = MemoryStore::new();
+        let m = restricted("vectorized and restricted", Some(eng()));
+        store.insert(&m, Some(&[0.1, 0.2, 0.3])).await.unwrap();
+        let plain = Memory::new(tenant_scope(), "plain");
+        store
+            .upsert_raw_batch(&[MemoryRow {
+                memory: plain.clone(),
+                embedding: Some(vec![0.4, 0.5, 0.6]),
+            }])
+            .await
+            .unwrap();
+        let mut loaded = store.load_active_with_embeddings().await.unwrap();
+        loaded.sort_by(|a, b| a.0.content.cmp(&b.0.content));
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].0.content, "plain");
+        assert_eq!(loaded[0].1, vec![0.4, 0.5, 0.6]);
+        assert_eq!(loaded[1].1, vec![0.1, 0.2, 0.3]);
+        assert_eq!(loaded[1].0.acl, Some(eng_sorted()));
+        assert_eq!(loaded[1].0.facets, doc_facets());
+    }
+
+    #[tokio::test]
+    async fn tenant_erasure_drops_its_acl_sets() {
+        let store = MemoryStore::new();
+        store
+            .insert(&restricted("x", Some(eng())), None)
+            .await
+            .unwrap();
+        let mut other = restricted("y", Some(eng()));
+        other.scope = MemoryScope::tenant("globex");
+        store.insert(&other, None).await.unwrap();
+        store.delete_by_tenant("acme").await.unwrap();
+        assert!(store.acl_registry().is_empty("acme"));
+        assert_eq!(store.acl_registry().len("globex"), 1);
+        let n: i64 = store
+            .write_db
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM memory_acl_sets WHERE tenant_id = 'acme'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn backup_and_restore_carry_the_acl_sets() {
+        let dir = tempfile::tempdir().unwrap();
+        let export = dir.path().join("export");
+        let src = MemoryStore::open(&dir.path().join("src.duckdb"), 1).unwrap();
+        let m = restricted("secret", Some(eng()));
+        src.insert(&m, None).await.unwrap();
+        src.export_to(&export).unwrap();
+
+        // Restoring into a store that knows nothing of the set: rows AND sets must come back.
+        let dst = MemoryStore::open(&dir.path().join("dst.duckdb"), 1).unwrap();
+        assert!(dst.acl_registry().is_empty("acme"));
+        dst.restore_from_export(&export, &dir.path().join("staging.duckdb"))
+            .unwrap();
+        let back = dst.get(m.id).await.unwrap().unwrap();
+        assert_eq!(back.acl, Some(eng_sorted()));
+        assert_eq!(back.facets, doc_facets());
+        assert!(dst
+            .acl_view("acme", &["group:eng".to_string()])
+            .permits(Some(acl_set_id(&eng()))));
+    }
+
+    #[test]
+    fn memory_input_builders_normalise_the_acl() {
+        let i = MemoryInput::new(tenant_scope(), "c")
+            .with_acl(vec!["b".into(), "a".into(), "b".into()])
+            .with_facets(doc_facets());
+        assert_eq!(i.acl, Some(vec!["a".to_string(), "b".to_string()]));
+        assert_eq!(i.facets, doc_facets());
+        assert_eq!(
+            MemoryInput::new(tenant_scope(), "c").with_acl(vec![]).acl,
+            Some(vec![])
+        );
+        assert_eq!(MemoryInput::new(tenant_scope(), "c").acl, None);
     }
 
     #[test]

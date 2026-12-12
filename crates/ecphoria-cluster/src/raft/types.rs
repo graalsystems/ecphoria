@@ -188,6 +188,115 @@ mod tests {
         }
     }
 
+    fn acl_memory() -> ecphoria_core::memory::cognition::Memory {
+        let mut mem = ecphoria_core::memory::cognition::Memory::new(
+            ecphoria_core::memory::cognition::MemoryScope::tenant("acme"),
+            "restricted section",
+        );
+        mem.acl = Some(vec!["group:eng".into(), "user:a@x.fr".into()]);
+        mem.facets = ecphoria_core::memory::acl::DocFacets {
+            source: Some("confluence".into()),
+            container: Some("ENG".into()),
+            lang: Some("fr".into()),
+            modified_at: Some(chrono::Utc::now()),
+        };
+        mem
+    }
+
+    #[test]
+    fn memory_upsert_with_acl_and_facets_roundtrips_through_messagepack() {
+        let mem = acl_memory();
+        let req = AppRequest::MemoryUpsert {
+            rows: vec![ecphoria_core::memory::cognition::MemoryRow {
+                memory: mem.clone(),
+                embedding: Some(vec![0.5]),
+            }],
+        };
+        let bytes = rmp_serde::to_vec(&req).unwrap();
+        match rmp_serde::from_slice::<AppRequest>(&bytes).unwrap() {
+            AppRequest::MemoryUpsert { rows } => {
+                assert_eq!(rows[0].memory.acl, mem.acl);
+                assert_eq!(rows[0].memory.facets, mem.facets);
+                assert_eq!(rows[0].embedding.as_deref(), Some(&[0.5][..]));
+            }
+            _ => panic!("wrong variant"),
+        }
+        // An empty (nobody) ACL survives and stays distinct from none.
+        let mut nobody = acl_memory();
+        nobody.acl = Some(vec![]);
+        let bytes = rmp_serde::to_vec(&AppRequest::MemoryUpsert {
+            rows: vec![ecphoria_core::memory::cognition::MemoryRow {
+                memory: nobody,
+                embedding: None,
+            }],
+        })
+        .unwrap();
+        match rmp_serde::from_slice::<AppRequest>(&bytes).unwrap() {
+            AppRequest::MemoryUpsert { rows } => assert_eq!(rows[0].memory.acl, Some(vec![])),
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[test]
+    fn memory_upsert_payload_without_acl_or_facets_still_decodes() {
+        use ecphoria_core::memory::cognition::{Memory, MemoryRow, MemoryScope, MemoryState};
+
+        // 1. A plain memory serialises without either key, i.e. exactly what the previous release
+        //    puts on the wire (map keys are strings in MessagePack, so absence is checkable).
+        let plain = Memory::new(MemoryScope::user("alice"), "likes tea");
+        let bytes = rmp_serde::to_vec(&AppRequest::MemoryUpsert {
+            rows: vec![MemoryRow {
+                memory: plain,
+                embedding: Some(vec![0.1]),
+            }],
+        })
+        .unwrap();
+        let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        assert!(has(b"likes tea") && has(b"mem_type"));
+        assert!(!has(b"acl") && !has(b"facets"));
+
+        // 2. A payload produced by a node that has never heard of `acl`/`facets` (a mirror of the
+        //    old `Memory`) decodes with the defaults.
+        #[derive(Serialize)]
+        struct OldMemory {
+            id: uuid::Uuid,
+            #[serde(flatten)]
+            scope: MemoryScope,
+            content: String,
+            importance: f32,
+            valid_from: chrono::DateTime<chrono::Utc>,
+            state: MemoryState,
+            version: u64,
+            created_at: chrono::DateTime<chrono::Utc>,
+            updated_at: chrono::DateTime<chrono::Utc>,
+            metadata: serde_json::Value,
+            mem_type: String,
+            project: Option<String>,
+        }
+        let now = chrono::Utc::now();
+        let old = OldMemory {
+            id: uuid::Uuid::new_v4(),
+            scope: MemoryScope::tenant("acme"),
+            content: "from an old node".into(),
+            importance: 0.5,
+            valid_from: now,
+            state: MemoryState::Active,
+            version: 1,
+            created_at: now,
+            updated_at: now,
+            metadata: serde_json::json!({}),
+            mem_type: "semantic".into(),
+            project: Some("kb".into()),
+        };
+        let old_bytes = rmp_serde::to_vec(&(old, Some(vec![0.25_f32]))).unwrap();
+        let row: MemoryRow = rmp_serde::from_slice(&old_bytes).unwrap();
+        assert_eq!(row.memory.content, "from an old node");
+        assert_eq!(row.memory.project.as_deref(), Some("kb"));
+        assert!(row.memory.acl.is_none());
+        assert!(row.memory.facets.is_empty());
+        assert_eq!(row.embedding.as_deref(), Some(&[0.25][..]));
+    }
+
     #[test]
     fn run_request_roundtrip_with_none_fields() {
         // Regression: Run/RunPatch must round-trip through MessagePack (positional encoding) even

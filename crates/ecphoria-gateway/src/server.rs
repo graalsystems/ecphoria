@@ -267,6 +267,10 @@ impl GatewayServer {
             }
         }
 
+        // A typo'd role (`key@tenant:servce`) used to become `writer`. Refuse to start instead.
+        crate::auth::middleware::validate_api_keys(&config.api_keys)
+            .map_err(|e| crate::Error::Auth(format!("invalid gateway.api_keys: {e}")))?;
+
         let listen_addr = config.listen.clone();
 
         // Fleet-shared cluster secret — authenticates the internal shard-forward rate-limit marker.
@@ -638,6 +642,36 @@ mod tests {
         )
         .await;
         assert!(result.is_err(), "must refuse to start (fail-closed)");
+    }
+
+    #[tokio::test]
+    async fn api_key_with_unknown_role_refuses_to_start() {
+        let engine = Arc::new(
+            EcphoriaEngine::new(ecphoria_core::CoreConfig::default())
+                .await
+                .unwrap(),
+        );
+        let config = GatewayConfig {
+            listen: "127.0.0.1:0".into(),
+            auth_enabled: true,
+            api_keys: vec!["sk_ok@acme:reader".into(), "sk_typo@acme:servce".into()],
+            ..Default::default()
+        };
+        let err = GatewayServer::start(
+            engine,
+            config,
+            None,
+            None::<Arc<tokio::sync::RwLock<ClusterCoordinator>>>,
+        )
+        .await
+        .err()
+        .expect("must refuse to start")
+        .to_string();
+        assert!(
+            err.contains("api_keys[1]") && err.contains("servce"),
+            "{err}"
+        );
+        assert!(!err.contains("sk_typo"), "the secret must not leak: {err}");
     }
 
     #[tokio::test]

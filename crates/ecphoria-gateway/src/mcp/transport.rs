@@ -518,6 +518,8 @@ async fn call_tool(
                     .get("project")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string()),
+                acl: None,
+                facets: Default::default(),
             };
             if let Some(coord) = &cluster {
                 // Run cognition on the leader, replicate the materialized rows through the log.

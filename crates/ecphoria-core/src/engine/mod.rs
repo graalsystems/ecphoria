@@ -1455,6 +1455,8 @@ impl EcphoriaEngine {
                     mem.importance = importance;
                     mem.source_event_ids = input.source_event_ids.clone();
                     mem.metadata = input.metadata.clone();
+                    mem.acl = input.acl.clone();
+                    mem.facets = input.facets.clone();
                     if let Some(t) = &input.mem_type {
                         mem.mem_type = t.clone();
                     }
@@ -1498,6 +1500,8 @@ impl EcphoriaEngine {
                 mem.valid_from = valid_at;
                 mem.source_event_ids = input.source_event_ids.clone();
                 mem.metadata = input.metadata.clone();
+                mem.acl = input.acl.clone();
+                mem.facets = input.facets.clone();
                 if let Some(t) = &input.mem_type {
                     mem.mem_type = t.clone();
                 }
@@ -1552,6 +1556,8 @@ impl EcphoriaEngine {
                     }
                     mem.source_event_ids = src;
                     mem.metadata = input.metadata.clone();
+                    mem.acl = input.acl.clone();
+                    mem.facets = input.facets.clone();
                     if let Some(t) = &input.mem_type {
                         mem.mem_type = t.clone();
                     }
@@ -1585,6 +1591,8 @@ impl EcphoriaEngine {
         }
         mem.source_event_ids = input.source_event_ids.clone();
         mem.metadata = input.metadata.clone();
+        mem.acl = input.acl.clone();
+        mem.facets = input.facets.clone();
         if let Some(t) = &input.mem_type {
             mem.mem_type = t.clone();
         }
@@ -1812,6 +1820,8 @@ impl EcphoriaEngine {
                     mem_type: Some("chunk".into()),
                     valid_from,
                     project: project.clone(),
+                    acl: None,
+                    facets: Default::default(),
                 }
             })
             .collect();
@@ -1933,6 +1943,8 @@ impl EcphoriaEngine {
                     mem_type: Some("episodic".into()),
                     valid_from: Some(e.timestamp),
                     project: None,
+                    acl: None,
+                    facets: Default::default(),
                 })
             })
             .collect();
@@ -2594,6 +2606,13 @@ impl EcphoriaEngine {
         Ok(hits)
     }
 
+    /// What a caller holding `principals` may see in `tenant`: unrestricted rows plus every ACL
+    /// set that intersects the principals. No principals ⇒ unrestricted rows only. Retrieval
+    /// filters with this; the helper that decides *who may assert principals* lives in the gateway.
+    pub fn acl_view(&self, tenant: &str, principals: &[String]) -> crate::memory::acl::AclView {
+        self.memory_store.acl_view(tenant, principals)
+    }
+
     /// Get a memory by id.
     pub async fn memory_get(&self, id: uuid::Uuid) -> Result<Option<Memory>> {
         self.memory_store.get(id).await
@@ -2899,6 +2918,8 @@ impl EcphoriaEngine {
             metadata: input.metadata,
             mem_type: input.mem_type.unwrap_or_else(|| "semantic".into()),
             project: input.project,
+            acl: input.acl,
+            facets: input.facets,
         };
         self.memory_store.upsert_raw(&memory, None).await?;
         self.publish_memory_change(&memory);
@@ -2931,6 +2952,8 @@ impl EcphoriaEngine {
             mem_type: Some(proposal.mem_type.clone()),
             valid_from: Some(proposal.valid_from),
             project: proposal.project.clone(),
+            acl: proposal.acl.clone(),
+            facets: proposal.facets.clone(),
         };
         let added = self.memory_add(input).await?;
         self.retire_proposal(proposal, "accepted", Some(added.memory.id))
