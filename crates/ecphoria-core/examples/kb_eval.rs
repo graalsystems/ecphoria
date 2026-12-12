@@ -31,7 +31,10 @@
 //! **CI gate.** `KB_MIN_RECALL5=<pct>` makes the harness exit non-zero when overall recall@5 falls
 //! below it, so a retrieval regression fails the build instead of shipping silently. The floor is
 //! deliberately set below the measured BM25-only baseline, not at it: this is a regression alarm,
-//! not a target to optimise against.
+//! not a target to optimise against. CI runs it twice (`.github/workflows/ci.yml`): on this
+//! repository's documentation at a pinned commit (`KB_ROOT`), where only code can move the number,
+//! and on the living documentation, whose recall also moves with every page added. `KB_TRACE=1`
+//! prints one line per question (its rank, the first five subjects) to compare two runs.
 //!
 //! Env: `KB_ROOT` (corpus root, default = workspace root), `KB_PAD` (filler count, default 0),
 //! `KB_K` (retrieval depth, default 10), plus the `ECPHORIA_EMBEDDING__*` / `ECPHORIA_RERANK__*` /
@@ -1067,6 +1070,8 @@ async fn run() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
+    // `KB_TRACE=1`: one line per question (its rank and the five first subjects), to compare two runs.
+    let trace = matches!(std::env::var("KB_TRACE").as_deref(), Ok("1") | Ok("true"));
     let k: usize = std::env::var("KB_K")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -1190,6 +1195,20 @@ async fn run() {
                     })
                     .collect(),
             });
+        }
+        if trace {
+            let top: Vec<&str> = hits
+                .iter()
+                .take(5)
+                .map(|h| h.memory.subject.as_deref().unwrap_or("-"))
+                .collect();
+            println!(
+                "TRACE rank={} q={:?} want={:?} top5={:?}",
+                rank.map_or("-".to_string(), |r| r.to_string()),
+                question.q,
+                question.doc,
+                top
+            );
         }
         records.push(Record {
             category: question.category.clone(),
