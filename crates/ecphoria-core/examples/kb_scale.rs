@@ -30,6 +30,9 @@
 //! that overlapped a save and those that did not), so the pause a save causes is read as the gap
 //! between the two `max_ms` values.
 //!
+//! `--exact-scan-below N` sets `memory.vector.exact_scan_below` (0 disables the exact scan, so the
+//! same reader can be measured on the filtered graph walk and on the exact path).
+//!
 //! Every phase prints `KB_SCALE key=value ...` lines; the run fails (exit 1) if a single hit falls
 //! outside the reader's permissions.
 //!
@@ -86,6 +89,7 @@ struct Args {
     label: String,
     threads: usize,
     save_during_ingest_every: u64,
+    exact_scan_below: Option<usize>,
 }
 
 fn parse_args() -> Args {
@@ -110,6 +114,7 @@ fn parse_args() -> Args {
         label: String::new(),
         threads: 1,
         save_during_ingest_every: 0,
+        exact_scan_below: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -166,6 +171,9 @@ fn parse_args() -> Args {
             }
             "--save-during-ingest-every" => {
                 a.save_during_ingest_every = val().parse().expect("--save-during-ingest-every")
+            }
+            "--exact-scan-below" => {
+                a.exact_scan_below = Some(val().parse().expect("--exact-scan-below: a number"))
             }
             other => {
                 eprintln!("unknown flag {other}");
@@ -687,6 +695,9 @@ fn config(args: &Args) -> CoreConfig {
     c.storage.data_dir = args.dir.to_string_lossy().to_string();
     c.embedding.dimension = args.dim;
     c.memory.vector.scalar = args.scalar;
+    if let Some(n) = args.exact_scan_below {
+        c.memory.vector.exact_scan_below = n;
+    }
     if let Some(m) = args.replay_margin_secs {
         c.memory.vector.replay_margin_secs = m;
     }
