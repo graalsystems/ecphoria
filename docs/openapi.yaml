@@ -36,7 +36,76 @@ components:
         user_id: { type: string }
         agent_id: { type: string }
         session_id: { type: string }
+    DocumentFacets:
+      type: object
+      properties:
+        source: { type: string }
+        container: { type: string }
+        title: { type: string }
+        url: { type: string }
+        author: { type: string }
+        labels: { type: array, items: { type: string } }
+        mime: { type: string }
+        lang: { type: string }
+        modified_at: { type: string, format: date-time }
+    DocumentIn:
+      type: object
+      required: [path, content]
+      properties:
+        path: { type: string, description: 'Stable identity of the document (normally a repo-relative path)' }
+        content: { type: string, description: 'Raw Markdown' }
+        valid_from: { type: string, format: date-time }
+        acl:
+          type: array
+          nullable: true
+          items: { type: string }
+          description: 'Opaque principals allowed to read. null or absent = unrestricted; [] = nobody.'
+        facets: { $ref: '#/components/schemas/DocumentFacets' }
+        metadata: { type: object }
+    DocumentIngestResult:
+      type: object
+      properties:
+        path: { type: string }
+        chunks: { type: integer }
+        inserted: { type: integer }
+        superseded: { type: integer }
+        confirmed: { type: integer }
+        removed: { type: integer }
+        updated: { type: integer, description: 'Of the confirmed sections, those whose ACL, facets or metadata changed in place' }
+    DocumentFilters:
+      type: object
+      properties:
+        sources: { type: array, items: { type: string } }
+        containers: { type: array, items: { type: string } }
+        langs: { type: array, items: { type: string } }
+        labels: { type: array, items: { type: string } }
+        modified_after: { type: string, format: date-time }
+        modified_before: { type: string, format: date-time }
+        path_prefix: { type: string }
+    DocumentHit:
+      type: object
+      properties:
+        path: { type: string }
+        section: { type: string, description: 'Heading trail, empty for a preamble' }
+        ordinal: { type: integer }
+        excerpt: { type: string }
+        score: { type: number }
+        title: { type: string, nullable: true }
+        url: { type: string, nullable: true }
+        source: { type: string, nullable: true }
+        container: { type: string, nullable: true }
+        modified_at: { type: string, nullable: true }
   responses:
+    ApiError:
+      description: 'Error body: {error: {code, message, request_id}}'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    RequestTimeout:
+      description: 'The request outlived its deadline (code REQUEST_TIMEOUT). Document writes have their own, longer deadline.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
     Unauthorized:
       description: Missing/invalid token
       content:
@@ -358,62 +427,205 @@ paths:
     post:
       summary: Batch-ingest up to 500 documents with facets, ACL and metadata
       description: >
-        Per-document failures are returned in errors; the rest of the batch is applied. Replicated through Raft. Writer or admin.
+        Per-document failures are returned in errors; the rest of the batch is applied. Re-sending
+        identical text with another acl, facets or metadata updates the sections in place (counted
+        as confirmed, no new version, vectors kept). Replicated through Raft. Writer or admin.
+        Document writes have their own deadline (gateway.documents_timeout_secs, 300 s).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [project, documents]
+              properties:
+                project: { type: string }
+                target_chars: { type: integer, default: 1500 }
+                documents:
+                  type: array
+                  maxItems: 500
+                  items: { $ref: '#/components/schemas/DocumentIn' }
       responses:
-        '200': { description: ok }
-        '400': { description: limit exceeded or invalid intent }
-        '403': { description: role not allowed }
+        '200':
+          description: One entry per document that was applied, and one per document that was not
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  results:
+                    type: array
+                    items: { $ref: '#/components/schemas/DocumentIngestResult' }
+                  errors:
+                    type: array
+                    items:
+                      type: object
+                      properties: { path: { type: string }, error: { type: string } }
+        '400': { $ref: '#/components/responses/ApiError' }
+        '403': { $ref: '#/components/responses/ApiError' }
         '422': { $ref: '#/components/responses/ValidationFailed' }
+        '504': { $ref: '#/components/responses/RequestTimeout' }
   /api/v1/documents/acl:
     post:
       summary: Change documents audience in place
       description: >
-        acl null means unrestricted, [] means nobody. Takes effect at once. Writer or admin.
+        acl null means unrestricted, [] means nobody. Applies to every active section of each
+        document; no re-chunking, no re-embedding; effective at once in both retrieval arms.
+        Writer or admin.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [project, updates]
+              properties:
+                project: { type: string }
+                updates:
+                  type: array
+                  items:
+                    type: object
+                    required: [path]
+                    properties:
+                      path: { type: string }
+                      acl:
+                        type: [array, 'null']
+                        items: { type: string }
       responses:
-        '200': { description: ok }
-        '400': { description: limit exceeded or invalid intent }
-        '403': { description: role not allowed }
-        '422': { $ref: '#/components/responses/ValidationFailed' }
+        '200':
+          description: Sections changed, and the paths that name no active document
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  updated: { type: integer }
+                  unknown_paths: { type: array, items: { type: string } }
+        '400': { $ref: '#/components/responses/ApiError' }
+        '403': { $ref: '#/components/responses/ApiError' }
+        '504': { $ref: '#/components/responses/RequestTimeout' }
   /api/v1/documents/expire:
     post:
       summary: Expire documents by path
-      description: >
-        Writer or admin.
+      description: Expires every active section of each path (history is kept). Writer or admin.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [project, paths]
+              properties:
+                project: { type: string }
+                paths: { type: array, items: { type: string } }
       responses:
-        '200': { description: ok }
-        '400': { description: limit exceeded or invalid intent }
-        '403': { description: role not allowed }
-        '422': { $ref: '#/components/responses/ValidationFailed' }
+        '200':
+          description: Sections expired
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { expired: { type: integer } }
+        '400': { $ref: '#/components/responses/ApiError' }
+        '403': { $ref: '#/components/responses/ApiError' }
+        '504': { $ref: '#/components/responses/RequestTimeout' }
   /api/v1/documents/search:
     post:
       summary: ACL-filtered document search
       description: >
-        k is capped at 20. Optional filters (sources, containers, langs, labels, modified_after, modified_before, path_prefix). Service or admin.
+        Hybrid (vector + lexical) when an embedding provider is configured, lexical otherwise.
+        k is capped at 20. Only service and admin keys may send principals (body field, or the
+        X-Ecphoria-Principals header, comma-separated); any other role sending them gets 403
+        PRINCIPALS_NOT_ALLOWED. No principals means unrestricted documents only (an admin
+        asserting none bypasses the filter).
+      parameters:
+        - { name: X-Ecphoria-Principals, in: header, schema: { type: string }, description: 'Comma-separated principals; the body field wins' }
+        - { name: X-Ecphoria-Tenant, in: header, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [project, query]
+              properties:
+                project: { type: string }
+                query: { type: string }
+                k: { type: integer, maximum: 20, default: 5 }
+                principals: { type: array, items: { type: string } }
+                filters: { $ref: '#/components/schemas/DocumentFilters' }
       responses:
-        '200': { description: ok }
-        '400': { description: limit exceeded or invalid intent }
-        '403': { description: role not allowed }
-        '422': { $ref: '#/components/responses/ValidationFailed' }
+        '200':
+          description: Best first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  mode: { type: string, enum: [hybrid, lexical] }
+                  hits:
+                    type: array
+                    items: { $ref: '#/components/schemas/DocumentHit' }
+        '400': { $ref: '#/components/responses/ApiError' }
+        '403': { $ref: '#/components/responses/ApiError' }
+        '504': { $ref: '#/components/responses/RequestTimeout' }
   /api/v1/documents/read:
     post:
       summary: Re-assemble one document, optionally one section
       description: >
-        Unknown, filtered or view-denied documents are indistinguishable. Service or admin.
+        A document that does not exist, that the principals may not see, or that the filters
+        exclude answers 404 (indistinguishable). Service or admin; same principals rules as search.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [project, path]
+              properties:
+                project: { type: string }
+                path: { type: string }
+                section: { type: string, description: 'Heading trail, e.g. "Install > Linux"' }
+                principals: { type: array, items: { type: string } }
+                filters:
+                  allOf: [{ $ref: '#/components/schemas/DocumentFilters' }]
+                  description: Only sources, containers and path_prefix are meaningful for a read
       responses:
-        '200': { description: ok }
-        '400': { description: limit exceeded or invalid intent }
-        '403': { description: role not allowed }
-        '422': { $ref: '#/components/responses/ValidationFailed' }
+        '200':
+          description: The document
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  path: { type: string }
+                  title: { type: [string, 'null'] }
+                  url: { type: [string, 'null'] }
+                  markdown: { type: string }
+                  sections: { type: array, items: { type: string } }
+        '403': { $ref: '#/components/responses/ApiError' }
+        '404': { $ref: '#/components/responses/ApiError' }
   /api/v1/documents/stats:
     get:
       summary: Document counts by source and container
-      description: >
-        Not ACL-filtered.
+      description: Reader, service, writer or admin. Counts only; not filtered by audience.
+      parameters:
+        - { name: project, in: query, required: true, schema: { type: string } }
       responses:
-        '200': { description: ok }
-        '400': { description: limit exceeded or invalid intent }
-        '403': { description: role not allowed }
-        '422': { $ref: '#/components/responses/ValidationFailed' }
+        '200':
+          description: Counts
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  documents: { type: integer }
+                  sections: { type: integer }
+                  restricted: { type: integer, description: Documents carrying an ACL (including the empty one) }
+                  by_source: { type: object, additionalProperties: { type: integer } }
+                  by_container: { type: object, additionalProperties: { type: integer }, description: Top 50 }
+                  last_ingest_at: { type: [string, 'null'], format: date-time }
+        '403': { $ref: '#/components/responses/ApiError' }
   /api/v1/documents/prune:
     post:
       summary: Expire the documents of a project that were not in the caller's latest import
@@ -565,6 +777,37 @@ paths:
       summary: Consolidate a closed session's events into memory (LLM-distilled or one memory)
       parameters: [ { name: id, in: path, required: true, schema: { type: string } } ]
       responses: { '200': { description: '{ session_id, distilled: N, memories: [...] }' } }
+  /api/v1/admin/memory/reembed:
+    post:
+      summary: Re-embed memories with the configured provider, one page per call (admin)
+      description: >
+        Run after changing the embedding model or dimension. One call re-embeds one page of
+        `limit` memories in (created_at, id) order strictly after `cursor`; post `next_cursor`
+        back until `complete` is true. The cursor moves past memories whose embedding failed, so
+        a walk always ends. In a cluster the leader computes the vectors and replicates the rows.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                limit: { type: integer, minimum: 1, maximum: 10000, default: 1000 }
+                cursor: { type: string, description: 'The previous answer''s next_cursor' }
+      responses:
+        '200':
+          description: One page done
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  reembedded: { type: integer }
+                  scanned: { type: integer }
+                  page_size: { type: integer }
+                  complete: { type: boolean }
+                  next_cursor: { type: string, nullable: true }
+        '400': { $ref: '#/components/responses/ApiError' }
+        '403': { $ref: '#/components/responses/ApiError' }
   /api/v1/admin/backup:
     post:
       summary: Trigger a full backup (admin)

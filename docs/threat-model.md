@@ -87,6 +87,24 @@ Ecphoria stores an AI agent's memory for one or many tenants:
   user rank, but a model may still be influenced. Don't grant an agent capabilities its memory
   sources shouldn't be able to trigger.
 
+- **A `service` key is a high-value secret.** It may assert any principals, so whoever holds it reads
+  *as anyone*: every restricted section of its tenant, including those of `org:all`-excluded groups.
+  Treat it like an admin read key: one per integration, kept in the integration's secret store,
+  declared by digest (`sha256:<hex>@<tenant>:service`) so the platform never holds the secret, rotated
+  on suspicion, and reachable only from the integration's network (NetworkPolicy). Ecphoria cannot
+  verify that the principals it is told are the end user's.
+- **A stolen writer key can widen ACLs.** `/documents/acl` and a document batch set audiences, so a
+  `writer` key can make any section visible to everyone (`null`) or to a group it controls, and can
+  expire or overwrite sections. It cannot *read* restricted sections back (writers assert no
+  principals), but it can change what others read. Keep writer keys with the loader only.
+- **Admin and SQL bypass the audience filter** (see [security.md](security.md#per-document-permissions)):
+  a key with either holds the whole tenant.
+- **Restart safety of derived indexes.** The saved vector index and the lexical index are advisory
+  files next to the DuckDB file. Both are re-checked against the table at boot and every candidate is
+  re-read from it before use, so a tampered or stale file can lose recall until a rebuild but cannot
+  show a row the table does not allow; an attacker who can write the data directory can of course
+  read the table itself.
+
 <a name="memory-poisoning"></a>
 ## Attack chain to keep in mind: memory poisoning
 

@@ -11,3 +11,4 @@ pub mod schema;
 pub mod semantic;
 pub mod state;
 pub mod stopwords;
+pub mod vector_persist;

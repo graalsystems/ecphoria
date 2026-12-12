@@ -97,6 +97,22 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    // Periodic save of the memory vector index (when it changed and either enough writes piled up
+    // or enough time passed: `memory.vector.save_after_writes` / `save_interval_secs`), so a crash
+    // costs a small reconcile at the next start, not a rebuild from every embedding.
+    {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
+            loop {
+                tick.tick().await;
+                if let Err(e) = engine.persist_memory_index_if_due().await {
+                    tracing::warn!(error = %e, "periodic memory vector index save failed");
+                }
+            }
+        });
+    }
+
     // Start Raft cluster if enabled
     let coordinator = Arc::new(RwLock::new(ecphoria_cluster::ClusterCoordinator::new(
         server_config.cluster.clone(),
@@ -212,8 +228,10 @@ async fn main() -> anyhow::Result<()> {
     // `shutdown`) so it can't fail on a lingering in-flight reference — the previous
     // `Arc::try_unwrap(...).shutdown()` would error ("engine still has active references") and skip
     // the save exactly when a request was still draining.
-    if let Err(e) = engine.persist().await {
-        tracing::warn!(error = %e, "failed to persist semantic index on shutdown");
+    // Nothing writes any more: save the vector indexes and leave the lexical index's
+    // "complete as of this fingerprint" marker, so the next start loads instead of rebuilding.
+    if let Err(e) = engine.persist_for_shutdown().await {
+        tracing::warn!(error = %e, "failed to persist the indexes on shutdown");
     }
 
     tracing::info!("Ecphoria shutdown complete");

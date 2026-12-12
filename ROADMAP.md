@@ -34,6 +34,10 @@ release notes. **API stability (SemVer with a deprecation policy) begins at `1.0
   queryable corpus. Markdown chunked on its heading hierarchy so an evolving document keeps history
   *per section*; an FTS5 inverted index so recall stays flat from 50 to 200k memories; per-project
   isolation that still fuses across projects. See `docs/knowledge-base.md`.
+- **Documents with permissions** — an external knowledge index: per-document ACLs over opaque
+  principals, enforced inside both retrieval arms, a `service` role that may assert them (REST and
+  MCP), TLS on the gateway, and a vector index that is saved and verified so a restart does not
+  re-parse the corpus. Sized at 200k and 1M sections on synthetic data (`docs/benchmarks-kb.md`).
 - **Import/export** — `git` (repo Markdown, commit dates as valid-time, `--watch`) and `github`
   (closed issues/PRs backfill); Obsidian round-trip (vault ↔ memories + graph edges), live
   `--watch` sync; Mem0/Zep importers.
@@ -52,6 +56,12 @@ release notes. **API stability (SemVer with a deprecation policy) begins at `1.0
 - **Vector dedup does not see within a batch** — contradiction resolution by subject does.
 - **Cluster mode has no batched write path**: `/memories/batch` falls back to per-memory Raft
   replication. Correct, without the speedup.
+- **Scale is measured to 1M sections, not 3M** (synthetic corpus, one node). A rebuild of the
+  vector index without a saved copy is minutes per million rows; the saved copy brings a clean
+  restart to seconds. Document ingest is single-writer; bulk apply is the cost centre
+  (`docs/benchmarks-kb.md`).
+- **The default lexical profile's rescoring stage is English-minded**; the FTS5 stage is per-language
+  under `multilingual`.
 - **Only Markdown is chunked.** PDFs and Office documents are stored as opaque attachments.
 - **No absolute "the corpus has no answer" signal.** Hits carry their vector `similarity`, but
   measured on the reference corpus the answered (p50 0.70) and unanswerable (p50 0.60)

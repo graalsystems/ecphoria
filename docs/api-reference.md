@@ -282,6 +282,35 @@ rows replicate through Raft (`MemoryUpsert`). Errors use the standard envelope w
 MCP: `search_documents`, `read_document`, `context_pack` (read-only tools, available to service and
 reader keys).
 
+The search and read routes take the reader's **principals** from the body (`principals`) or the
+`X-Ecphoria-Principals` header (comma-separated; the body wins). Only a `service` or `admin` key may
+assert principals, any other role gets 403 `PRINCIPALS_NOT_ALLOWED`; with no principals only
+unrestricted documents are visible. `filters` narrows by `sources`, `containers`, `langs`,
+`labels`, `modified_after` / `modified_before` and `path_prefix`, and is applied inside both arms
+(not after the cut), so a narrow filter still returns `k` hits when `k` visible sections exist.
+The SQL and PG-wire paths cannot assert principals. See [security.md](./security.md).
+
+`search` answers `{"mode": "hybrid" | "lexical", "hits": [{path, section, ordinal, excerpt, score,
+title, url, source, container, modified_at}]}`; `mode` is `lexical` when no embedding provider is
+available. The default lexical profile stems English; `memory.lexical.profile = "multilingual"`
+indexes per language (see [deployment.md](./deployment.md#multilingual-search)). Note that stage
+two of the lexical arm (the in-process scoring of the FTS5 candidates) still tokenizes with the
+default profile's English-minded rules, so under `multilingual` a French inflection can be a
+candidate without being rescored as a match.
+
+### Re-embedding after a model change
+
+```bash
+POST /api/v1/admin/memory/reembed   # admin; {"limit": 1000, "cursor": "<next_cursor>"}
+# -> {"reembedded": 1000, "scanned": 1000, "page_size": 1000, "complete": false, "next_cursor": "…"}
+```
+
+One call is one page, in `(created_at, id)` order after `cursor`; post `next_cursor` back until
+`complete` is `true`. `limit` is clamped to 1-10000. A memory whose embedding failed is skipped and
+the cursor moves past it, so a walk always ends; an unparseable cursor is 400 `INVALID_CURSOR`.
+A re-embedding replaces the stored vector, which also invalidates the saved vector index (it is
+re-saved on the next periodic save; see [deployment.md](./deployment.md#memory--vector-index)).
+
 ### Upsert on your own identifier
 
 ```bash
@@ -573,17 +602,25 @@ See `ecphoria --help` for the full command set (retention, audit, tenant, memory
 
 ## Error Responses
 
-All endpoints return errors in this format:
+The REST API returns errors in one envelope; `code` is a stable UPPERCASE token to branch on,
+`message` is for people, and `request_id` is the id to quote when reporting a problem:
 
 ```json
 {
-  "error": "description of what went wrong"
+  "error": {
+    "code": "VALIDATION_FAILED",
+    "message": "what went wrong, every problem at once where there are several",
+    "request_id": "c4f0…"
+  }
 }
 ```
 
+The one exception is the leader-forwarding `not_leader` body (see
+[Leader Forwarding](#leader-forwarding)), which predates the envelope.
+
 HTTP status codes:
 - `200` — Success
-- `307` — Temporary Redirect (follower node, retry on leader)
+- `307` — A follower with no `cluster.peer_http` configured cannot proxy a write and answers `not_leader` with no `Location` (see Leader Forwarding)
 - `400` — Bad request (malformed JSON, invalid parameters)
 - `401` — Unauthorized (missing or invalid API key)
 - `403` — Forbidden (insufficient permissions)
@@ -594,4 +631,7 @@ HTTP status codes:
   every problem, see [facts.md](./facts.md))
 - `500` — Internal server error
 - `503` — Service Unavailable (no leader elected yet)
-- `504` — Gateway Timeout (request exceeded 30s HTTP timeout)
+- `504` — Gateway Timeout: the request outlived its deadline. Body is the standard envelope with
+  `code: REQUEST_TIMEOUT`. The default deadline is 30 s; document writes (`/documents/batch`,
+  `/acl`, `/expire`, `/prune`) have their own, `gateway.documents_timeout_secs` (default 300 s).
+  A timed-out write may still complete: re-send it, it is idempotent

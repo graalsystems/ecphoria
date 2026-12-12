@@ -64,6 +64,22 @@ use super::lexical_ml::{self, LexicalProfile, MlConfig};
 ///   longer `facture.`), and the tokenizer profile is stored in `lex_meta`.
 const SCHEMA_VERSION: i64 = 3;
 
+static FILTERED_SEARCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EXAMINED_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CEILING_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Process-wide counters of the filtered lexical search, for diagnostics and the scale benchmark:
+/// `(searches, ranked rows examined, searches that hit the examined-rows ceiling short of their
+/// limit)`.
+pub fn filtered_search_counters() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        FILTERED_SEARCHES.load(Relaxed),
+        EXAMINED_ROWS.load(Relaxed),
+        CEILING_HITS.load(Relaxed),
+    )
+}
+
 /// Up to this many permitted set ids are pushed into the SQL (`acl_set IN (…)`); beyond it the
 /// ACL is checked in Rust while the ranked matches are enumerated, so a caller holding thousands
 /// of sets does not build a statement of thousands of literals.
@@ -258,12 +274,13 @@ impl LexicalIndex {
     fn write_entry(tx: &rusqlite::Transaction<'_>, e: &LexicalEntry) -> crate::Result<()> {
         let id_s = e.id.to_string();
         // Drop any previous body for this id before re-inserting: FTS5 has no upsert.
-        tx.execute(
+        // Prepared once per connection, not once per row: a rebuild writes millions of rows.
+        tx.prepare_cached(
             "DELETE FROM mem_fts WHERE rowid = (SELECT rowid FROM mem_docs WHERE id = ?1)",
-            [&id_s],
         )
+        .and_then(|mut st| st.execute([&id_s]))
         .map_err(|e| crate::Error::Storage(format!("lexical delete: {e}")))?;
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO mem_docs(id, scope, project, acl_set, doc_source, doc_container,
                                   doc_lang, doc_modified, path)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -272,7 +289,9 @@ impl LexicalIndex {
                  acl_set = excluded.acl_set, doc_source = excluded.doc_source,
                  doc_container = excluded.doc_container, doc_lang = excluded.doc_lang,
                  doc_modified = excluded.doc_modified, path = excluded.path",
-            rusqlite::params![
+        )
+        .and_then(|mut st| {
+            st.execute(rusqlite::params![
                 &id_s,
                 e.scope_key,
                 e.project,
@@ -282,25 +301,24 @@ impl LexicalIndex {
                 e.facets.lang,
                 e.facets.modified_at.map(|t| t.timestamp_micros()),
                 Self::path_of(e.subject.as_deref()),
-            ],
-        )
+            ])
+        })
         .map_err(|e| crate::Error::Storage(format!("lexical doc upsert: {e}")))?;
         let rowid: i64 = tx
-            .query_row("SELECT rowid FROM mem_docs WHERE id = ?1", [&id_s], |r| {
-                r.get(0)
-            })
+            .prepare_cached("SELECT rowid FROM mem_docs WHERE id = ?1")
+            .and_then(|mut st| st.query_row([&id_s], |r| r.get(0)))
             .map_err(|e| crate::Error::Storage(format!("lexical rowid: {e}")))?;
         // `tokenchars '-_.'` would glue a sentence's full stop to its last word; the text FTS5
         // sees has edge punctuation separated (the query side does the same when it splits).
-        tx.execute(
-            "INSERT INTO mem_fts(rowid, subject, content) VALUES(?1, ?2, ?3)",
-            rusqlite::params![
-                rowid,
-                lexical_ml::trim_edge_punct(e.subject.as_deref().unwrap_or("")),
-                lexical_ml::trim_edge_punct(&e.content)
-            ],
-        )
-        .map_err(|e| crate::Error::Storage(format!("lexical fts insert: {e}")))?;
+        tx.prepare_cached("INSERT INTO mem_fts(rowid, subject, content) VALUES(?1, ?2, ?3)")
+            .and_then(|mut st| {
+                st.execute(rusqlite::params![
+                    rowid,
+                    lexical_ml::trim_edge_punct(e.subject.as_deref().unwrap_or("")),
+                    lexical_ml::trim_edge_punct(&e.content)
+                ])
+            })
+            .map_err(|e| crate::Error::Storage(format!("lexical fts insert: {e}")))?;
         Ok(())
     }
 
@@ -366,6 +384,34 @@ impl LexicalIndex {
         let db = self.db.lock();
         db.execute_batch("DELETE FROM mem_fts; DELETE FROM mem_docs;")
             .map_err(|e| crate::Error::Storage(format!("lexical clear: {e}")))?;
+        Ok(())
+    }
+
+    /// Take the "complete as of this fingerprint" marker, if one was left by a clean shutdown,
+    /// and remove it: from here on the index is being written to, so a crash must not leave a
+    /// marker that claims it is complete.
+    pub fn take_clean_marker(&self) -> Option<String> {
+        let db = self.db.lock();
+        let v: Option<String> = db
+            .query_row(
+                "SELECT v FROM lex_meta WHERE k = 'clean_fingerprint'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        let _ = db.execute("DELETE FROM lex_meta WHERE k = 'clean_fingerprint'", []);
+        v
+    }
+
+    /// Record that the index is complete as of `fingerprint` (the store's
+    /// `lexical_fingerprint`). Call it only when no write is in flight (a clean shutdown).
+    pub fn set_clean_marker(&self, fingerprint: &str) -> crate::Result<()> {
+        let db = self.db.lock();
+        db.execute(
+            "INSERT OR REPLACE INTO lex_meta(k, v) VALUES('clean_fingerprint', ?1)",
+            [fingerprint],
+        )
+        .map_err(|e| crate::Error::Storage(format!("lexical marker: {e}")))?;
         Ok(())
     }
 
@@ -539,7 +585,10 @@ impl LexicalIndex {
                 break;
             }
         }
+        FILTERED_SEARCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        EXAMINED_ROWS.fetch_add(out.examined as u64, std::sync::atomic::Ordering::Relaxed);
         if out.ceiling_reached && out.hits.len() < limit {
+            CEILING_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             metrics::counter!("ecphoria_lexical_acl_ceiling_total").increment(1);
             tracing::warn!(
                 examined = out.examined,

@@ -348,6 +348,8 @@ impl EcphoriaEngine {
             item: DocumentBatchItem,
             inputs: Vec<MemoryInput>,
             previous: Vec<Memory>,
+            /// Active rows under the path, for the per-section contradiction lookup.
+            under_path: Vec<Memory>,
             /// Index into the flat list of texts to embed, per input (`None` = no embedding needed).
             embed_slot: Vec<Option<usize>>,
         }
@@ -356,6 +358,17 @@ impl EcphoriaEngine {
         let mut prepared: Vec<Prepared> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut to_embed: Vec<String> = Vec::new();
+
+        // What is already stored under these documents, read once for the whole batch.
+        let paths: Vec<String> = docs
+            .iter()
+            .filter(|d| path_problem(&d.path).is_none())
+            .map(|d| d.path.clone())
+            .collect();
+        let mut stored = self
+            .memory_store
+            .find_active_by_documents(scope, &paths)
+            .await?;
 
         for item in docs {
             if let Some(why) = path_problem(&item.path) {
@@ -431,13 +444,21 @@ impl EcphoriaEngine {
                 ));
             }
 
-            let previous: Vec<Memory> = self
-                .memory_store
-                .find_active_by_document(scope, &item.path)
-                .await?
-                .into_iter()
-                .filter(|m| is_section(m, project))
-                .collect();
+            // Every active row under this path (any kind, any project), newest first: the lookup
+            // for each section's contradiction check is answered from it too.
+            let under_path: Vec<Memory> = stored
+                .remove(&normalize_subject(&item.path))
+                .unwrap_or_default();
+            let previous: Vec<Memory> = {
+                let mut v: Vec<Memory> = under_path
+                    .iter()
+                    .filter(|m| is_section(m, project))
+                    .cloned()
+                    .collect();
+                // `find_active_by_document` ordered by subject.
+                v.sort_by(|a, b| a.subject.cmp(&b.subject));
+                v
+            };
             let existing: HashMap<&str, &str> = previous
                 .iter()
                 .filter_map(|m| Some((m.subject.as_deref()?, m.content.as_str())))
@@ -506,6 +527,7 @@ impl EcphoriaEngine {
                 item,
                 inputs,
                 previous,
+                under_path,
                 embed_slot,
             });
         }
@@ -517,6 +539,7 @@ impl EcphoriaEngine {
                 item,
                 inputs,
                 previous,
+                under_path,
                 embed_slot,
             } = p;
             let produced: HashSet<String> = inputs
@@ -533,7 +556,18 @@ impl EcphoriaEngine {
             let mut failed: Option<String> = None;
             for (input, slot) in inputs.into_iter().zip(embed_slot) {
                 let embedding = slot.and_then(|i| vectors.get_mut(i).and_then(Option::take));
-                match self.memory_plan_with_embedding(input, embedding).await {
+                // The active rows of exactly this (scope, subject, project), as
+                // `find_active_by_subject` would return them.
+                let subject = input.subject.as_deref().map(normalize_subject);
+                let known: Vec<Memory> = under_path
+                    .iter()
+                    .filter(|m| {
+                        m.subject.as_deref() == subject.as_deref()
+                            && m.project.as_deref() == input.project.as_deref()
+                    })
+                    .cloned()
+                    .collect();
+                match self.memory_plan_hinted(input, embedding, Some(known)).await {
                     Ok((add, planned)) => {
                         match add.outcome {
                             MemoryOutcome::Inserted | MemoryOutcome::Conflict => {

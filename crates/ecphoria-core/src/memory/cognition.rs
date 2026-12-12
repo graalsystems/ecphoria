@@ -202,21 +202,32 @@ impl Memory {
     }
 
     /// Build the vector-index entry for this memory (id-stable so updates re-key cleanly).
+    ///
+    /// The entry carries **neither the text nor a metadata blob**: the index only proposes ids,
+    /// and every candidate is re-read from DuckDB (the source of truth) before it is shown. A
+    /// copy of the content per entry would double the resident text of a document base for
+    /// nothing, and at millions of sections that is gigabytes.
     pub fn to_semantic_entry(&self, embedding: Vec<f32>) -> SemanticEntry {
         SemanticEntry {
             id: self.id,
-            content: self.content.clone(),
+            content: String::new(),
             embedding,
-            metadata: serde_json::json!({
-                "kind": "memory",
-                "tenant_id": self.scope.tenant_id,
-                "user_id": self.scope.user_id,
-                "agent_id": self.scope.agent_id,
-                "session_id": self.scope.session_id,
-                "subject": self.subject,
-            }),
+            metadata: serde_json::Value::Null,
         }
     }
+}
+
+/// One memory as the vector index needs it at boot (no text).
+#[derive(Debug, Clone)]
+pub struct VectorIndexRow {
+    pub id: Uuid,
+    /// Exact-scope partition key.
+    pub scope_key: String,
+    pub attrs: super::semantic::EntryAttrs,
+    /// `updated_at`, microseconds since the epoch.
+    pub updated_micros: i64,
+    /// Present only when the page was read `with_embeddings`.
+    pub embedding: Option<Vec<f32>>,
 }
 
 /// Lifecycle state of a graph edge: `active` until a contradicting edge supersedes it (then the
@@ -1954,21 +1965,60 @@ impl MemoryStore {
     ) -> crate::Result<Vec<Memory>> {
         let (where_sql, mut params) = scope.where_clause();
         let path = normalize_subject(doc_path);
-        // `LIKE` metacharacters in a file path would silently widen the match, so escape them and
-        // bind the pattern rather than interpolating it.
-        let escaped = path
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
+        // The sections of a document are the subjects `path#...`: the half-open range
+        // `[path#, path$)` (`$` is the character after `#`). A range on the indexed `subject`
+        // column can be served by the index; the `LIKE 'path#%' ESCAPE` it replaces was read as a
+        // scan of the whole scope, so the cost of ingesting one document grew with the corpus.
+        // Also exact on `%`, `_` and `\` in a path, with nothing to escape.
         let sql = format!(
             "SELECT {} FROM memories WHERE {} AND state = 'active' \
-             AND (subject = ? OR subject LIKE ? ESCAPE '\\') ORDER BY subject",
+             AND (subject = ? OR (subject >= ? AND subject < ?)) ORDER BY subject",
             Self::SELECT_COLS,
             where_sql
         );
-        params.push(path);
-        params.push(format!("{escaped}#%"));
+        params.push(path.clone());
+        params.push(format!("{path}#"));
+        params.push(format!("{path}$"));
         self.query_memories(&sql, &params)
+    }
+
+    /// The active rows of **many documents at once**, grouped by normalized document path.
+    ///
+    /// One statement per 1 000 paths instead of one per document (and one per section for the
+    /// contradiction lookup that follows): DuckDB answers an equality on `subject` with a scan
+    /// here, so each statement costs a pass over the table plus a fixed ~3 ms, and a loader sending
+    /// 250 documents of 10 sections paid for 2 750 of them. Rows are those whose subject is
+    /// `path` or `path#...`, newest valid-time first within a path.
+    pub async fn find_active_by_documents(
+        &self,
+        scope: &MemoryScope,
+        paths: &[String],
+    ) -> crate::Result<std::collections::HashMap<String, Vec<Memory>>> {
+        let mut out: std::collections::HashMap<String, Vec<Memory>> =
+            std::collections::HashMap::new();
+        for chunk in paths.chunks(1000) {
+            let (where_sql, mut params) = scope.where_clause();
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT {} FROM memories WHERE {} AND state = 'active' \
+                 AND split_part(subject, '#', 1) IN ({placeholders}) \
+                 ORDER BY valid_from DESC",
+                Self::SELECT_COLS,
+                where_sql
+            );
+            params.extend(chunk.iter().map(|p| normalize_subject(p)));
+            for m in self.query_memories(&sql, &params)? {
+                let path = m
+                    .subject
+                    .as_deref()
+                    .map(|s| s.split('#').next().unwrap_or(s).to_string())
+                    .unwrap_or_default();
+                out.entry(path).or_default().push(m);
+            }
+        }
+        Ok(out)
     }
 
     /// Active document chunks belonging to one project — the candidate set for a prune.
@@ -2006,22 +2056,34 @@ impl MemoryStore {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        const BATCH: usize = 512;
+        const BATCH: usize = 4096;
         let (where_sql, scope_params) = scope.where_clause();
         let mut found: std::collections::HashMap<Uuid, Memory> = std::collections::HashMap::new();
+        // The wanted ids travel as **one** parameter and are joined to the table, and the ACL is
+        // **not** part of the statement. Both are measured choices (`docs/benchmarks-kb.md`):
+        // with `AND (acl_set IS NULL OR acl_set IN (<the caller's sets>))` in the text, DuckDB
+        // stopped using the key for the lookup and evaluated the list on every row of the table,
+        // so re-reading six candidates took 300 ms for a caller holding a thousand sets, against
+        // 2 ms without it; and `id IN (?, ?, …)` took twice the time of the join at 512 ids. The
+        // permission check loses nothing: every row read is checked just below, against the ACL
+        // the row itself carries.
+        let sql = format!(
+            "SELECT {} FROM memories \
+             JOIN (SELECT unnest(string_split(?, ',')) AS wanted_id) AS wanted \
+               ON memories.id = wanted.wanted_id \
+             WHERE {} AND state = 'active'",
+            Self::SELECT_COLS,
+            where_sql,
+        );
         for chunk in ids.chunks(BATCH) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
+            // Ids are `Uuid`s formatted by us (hex and dashes), never caller text.
+            let wanted = chunk
+                .iter()
+                .map(Uuid::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
-            let sql = format!(
-                "SELECT {} FROM memories WHERE {} AND state = 'active' AND id IN ({}){}",
-                Self::SELECT_COLS,
-                where_sql,
-                placeholders,
-                view.sql_clause("acl_set"),
-            );
-            let mut params = scope_params.clone();
-            params.extend(chunk.iter().map(|id| id.to_string()));
+            let mut params = vec![wanted];
+            params.extend(scope_params.iter().cloned());
             // The index proposed these ids, the store disposes: re-checked here whatever the index
             // believed about the row's ACL.
             for m in Self::only_permitted(view, self.query_memories(&sql, &params)?) {
@@ -2031,27 +2093,30 @@ impl MemoryStore {
         Ok(ids.iter().filter_map(|id| found.remove(id)).collect())
     }
 
-    /// Page through the active corpus returning only what the lexical index needs (id, scope,
-    /// project, subject, content, ACL set and facets) — used to rebuild the index on boot / on
-    /// reindex.
+    /// One keyset page of the active corpus, narrow: only what the lexical index needs (id,
+    /// scope, project, subject, content, ACL set and facets). Used to rebuild the index on boot /
+    /// on reindex.
     ///
-    /// Ordered by `id` (unique and stable) so paging can't skip or repeat a row, and deliberately
-    /// narrow so rebuilding a large corpus doesn't materialize whole `Memory` rows.
-    pub async fn lexical_page(
+    /// `WHERE id > after ORDER BY id LIMIT n`: `id` is the primary key, so the page is an index
+    /// range read whose cost does not grow with how far into the corpus it is (an `OFFSET` walks
+    /// and discards every earlier row, which is quadratic over a rebuild), and a row written
+    /// while paging can neither shift nor repeat a page. Returns the page and the last id read
+    /// (the next call's `after`; `None` when the page is empty).
+    pub async fn lexical_page_after(
         &self,
-        offset: usize,
+        after: Option<&str>,
         limit: usize,
-    ) -> crate::Result<Vec<super::lexical::LexicalEntry>> {
+    ) -> crate::Result<(Vec<super::lexical::LexicalEntry>, Option<String>)> {
         let db = self.read_conn();
         let sql =
             "SELECT id, tenant_id, user_id, agent_id, session_id, subject, content, project, \
                    acl_set, doc_source, doc_container, doc_lang, doc_modified::VARCHAR \
-                   FROM memories WHERE state = 'active' ORDER BY id LIMIT ? OFFSET ?";
+                   FROM memories WHERE state = 'active' AND id > ? ORDER BY id LIMIT ?";
         let mut stmt = db
             .prepare(sql)
             .map_err(|e| crate::Error::Query(e.to_string()))?;
         let rows = stmt
-            .query_map([limit as i64, offset as i64], |row| {
+            .query_map(duckdb::params![after.unwrap_or(""), limit as i64], |row| {
                 let id: String = row.get(0)?;
                 let scope = MemoryScope {
                     tenant_id: row.get::<_, String>(1)?,
@@ -2078,22 +2143,173 @@ impl MemoryStore {
                 ))
             })
             .map_err(|e| crate::Error::Query(e.to_string()))?;
-        Ok(rows
-            .filter_map(|r| r.ok())
-            .filter_map(|(id, scope, project, subject, content, acl_set, facets)| {
-                Uuid::parse_str(&id)
-                    .ok()
-                    .map(|id| super::lexical::LexicalEntry {
-                        id,
-                        scope_key: scope_partition_key(&scope),
-                        project,
-                        subject,
-                        content,
-                        acl_set,
-                        facets,
-                    })
+        let mut last = None;
+        let mut out = Vec::new();
+        for r in rows {
+            let (id, scope, project, subject, content, acl_set, facets) =
+                r.map_err(|e| crate::Error::Query(format!("lexical page: {e}")))?;
+            last = Some(id.clone());
+            if let Ok(id) = Uuid::parse_str(&id) {
+                out.push(super::lexical::LexicalEntry {
+                    id,
+                    scope_key: scope_partition_key(&scope),
+                    project,
+                    subject,
+                    content,
+                    acl_set,
+                    facets,
+                });
+            }
+        }
+        Ok((out, last))
+    }
+
+    /// One keyset page of the memories that belong in the vector index, **without** their text:
+    /// id, exact scope, the filter attributes and `updated_at`. With `with_embeddings` the stored
+    /// embedding is read too (a from-scratch rebuild needs every one; a reconcile of a loaded
+    /// index only the few that changed).
+    pub async fn vector_index_page(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+        with_embeddings: bool,
+    ) -> crate::Result<(Vec<VectorIndexRow>, Option<String>)> {
+        let db = self.read_conn();
+        let sql = format!(
+            "SELECT id, tenant_id, user_id, agent_id, session_id, project, subject, acl_set, \
+                    doc_source, doc_container, doc_lang, epoch_us(doc_modified), \
+                    epoch_us(updated_at){} \
+             FROM memories WHERE state = 'active' AND embedding IS NOT NULL AND id > ? \
+             ORDER BY id LIMIT ?",
+            if with_embeddings {
+                ", embedding::VARCHAR"
+            } else {
+                ""
+            }
+        );
+        let mut stmt = db
+            .prepare(&sql)
+            .map_err(|e| crate::Error::Query(e.to_string()))?;
+        let rows = stmt
+            .query_map(duckdb::params![after.unwrap_or(""), limit as i64], |row| {
+                let id: String = row.get(0)?;
+                let scope = MemoryScope {
+                    tenant_id: row.get::<_, String>(1)?,
+                    user_id: row.get::<_, Option<String>>(2)?,
+                    agent_id: row.get::<_, Option<String>>(3)?,
+                    session_id: row.get::<_, Option<String>>(4)?,
+                };
+                let subject: Option<String> = row.get(6)?;
+                let attrs = super::semantic::EntryAttrs {
+                    acl_set: row.get::<_, Option<i64>>(7)?,
+                    project: row.get::<_, Option<String>>(5)?.as_deref().map(Arc::from),
+                    source: row.get::<_, Option<String>>(8)?.as_deref().map(Arc::from),
+                    container: row.get::<_, Option<String>>(9)?.as_deref().map(Arc::from),
+                    lang: row.get::<_, Option<String>>(10)?.as_deref().map(Arc::from),
+                    modified_micros: row.get::<_, Option<i64>>(11)?,
+                    path: subject
+                        .as_deref()
+                        .map(|s| Arc::from(s.split('#').next().unwrap_or(s))),
+                };
+                let updated_micros: i64 = row.get(12)?;
+                let embedding = if with_embeddings {
+                    let raw: String = row.get(13)?;
+                    serde_json::from_str::<Vec<f32>>(&raw)
+                        .ok()
+                        .filter(|e| !e.is_empty())
+                } else {
+                    None
+                };
+                Ok((id, scope, attrs, updated_micros, embedding))
             })
-            .collect())
+            .map_err(|e| crate::Error::Query(e.to_string()))?;
+        let mut last = None;
+        let mut out = Vec::new();
+        for r in rows {
+            let (id, scope, attrs, updated_micros, embedding) =
+                r.map_err(|e| crate::Error::Query(format!("vector index page: {e}")))?;
+            last = Some(id.clone());
+            if let Ok(id) = Uuid::parse_str(&id) {
+                out.push(VectorIndexRow {
+                    id,
+                    scope_key: scope_partition_key(&scope),
+                    attrs,
+                    updated_micros,
+                    embedding,
+                });
+            }
+        }
+        Ok((out, last))
+    }
+
+    /// Stored embeddings of active memories, by id (those without one are absent from the map).
+    pub async fn embeddings_by_ids(
+        &self,
+        ids: &[Uuid],
+    ) -> crate::Result<std::collections::HashMap<Uuid, Vec<f32>>> {
+        let mut out = std::collections::HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(512) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT id, embedding::VARCHAR FROM memories \
+                 WHERE state = 'active' AND embedding IS NOT NULL AND id IN ({placeholders})"
+            );
+            let params: Vec<String> = chunk.iter().map(|i| i.to_string()).collect();
+            let db = self.read_conn();
+            let mut stmt = db
+                .prepare(&sql)
+                .map_err(|e| crate::Error::Query(e.to_string()))?;
+            let rows = stmt
+                .query_map(duckdb::params_from_iter(params.iter()), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| crate::Error::Query(e.to_string()))?;
+            for r in rows {
+                let (id, raw) = r.map_err(|e| crate::Error::Query(e.to_string()))?;
+                if let (Ok(id), Ok(v)) =
+                    (Uuid::parse_str(&id), serde_json::from_str::<Vec<f32>>(&raw))
+                {
+                    if !v.is_empty() {
+                        out.insert(id, v);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Newest `updated_at` in the table, as microseconds since the epoch (0 when empty): the
+    /// watermark a saved vector index records.
+    pub async fn max_updated_micros(&self) -> crate::Result<i64> {
+        let db = self.read_conn();
+        db.query_row(
+            "SELECT coalesce(max(epoch_us(updated_at)), 0) FROM memories",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map_err(|e| crate::Error::Query(e.to_string()))
+    }
+
+    /// A fingerprint of what the lexical index is built from: how many active rows, the newest
+    /// `updated_at`, and an order-independent hash over each row's id, version, scope, subject,
+    /// project, ACL set and facets. The lexical index is current iff the fingerprint recorded
+    /// when it was last known complete equals this one (one columnar pass: no text is read).
+    pub async fn lexical_fingerprint(&self) -> crate::Result<String> {
+        let db = self.read_conn();
+        db.query_row(
+            "SELECT count(*)::VARCHAR || ':' || coalesce(max(epoch_us(updated_at)), 0)::VARCHAR \
+                    || ':' || coalesce(sum(hash(id, version, tenant_id, coalesce(user_id, ''), \
+                    coalesce(agent_id, ''), coalesce(session_id, ''), coalesce(subject, ''), \
+                    coalesce(project, ''), coalesce(acl_set, 0), coalesce(doc_source, ''), \
+                    coalesce(doc_container, ''), coalesce(doc_lang, ''), \
+                    coalesce(epoch_us(doc_modified), 0), length(content)))::HUGEINT, 0)::VARCHAR \
+             FROM memories WHERE state = 'active'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .map_err(|e| crate::Error::Query(e.to_string()))
     }
 
     /// Active memories for a scope with optional conjunctive filters + offset pagination. Stable

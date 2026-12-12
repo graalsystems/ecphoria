@@ -104,6 +104,72 @@ pub struct MemoryConfig {
     pub query_log: QueryLogConfig,
     pub governance: GovernanceConfig,
     pub lexical: LexicalConfig,
+    pub vector: VectorConfig,
+}
+
+/// Scalar kind a vector is stored as in the memory layer's HNSW index.
+///
+/// `f32` is exact; `f16` halves the vector memory for a recall loss that is usually within
+/// noise; `i8` quarters it, with a measurable recall cost (see `docs/benchmarks-kb.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VectorScalar {
+    #[default]
+    F32,
+    F16,
+    I8,
+}
+
+impl VectorScalar {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VectorScalar::F32 => "f32",
+            VectorScalar::F16 => "f16",
+            VectorScalar::I8 => "i8",
+        }
+    }
+}
+
+/// The memory layer's vector index: precision and persistence.
+///
+/// ```toml
+/// [memory.vector]
+/// scalar = "f32"            # "f32" | "f16" | "i8"; a change rebuilds the index at the next start
+/// persist = true            # save the index and load it at boot instead of rebuilding it
+/// dir = ""                  # "" = <cognition db path>.vectors, next to the DuckDB file
+/// save_interval_secs = 300  # periodic save when anything changed (0 = only on shutdown)
+/// save_after_writes = 50000 # ... or as soon as this many writes accumulated (0 = never by count)
+/// replay_margin_secs = 120  # rows written this close before a save are re-read at boot
+/// ```
+///
+/// A saved index is **advisory**: DuckDB stays the source of truth, and boot reconciles the
+/// loaded index against it. A missing, truncated or mismatching file means a rebuild.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct VectorConfig {
+    pub scalar: VectorScalar,
+    pub persist: bool,
+    pub dir: String,
+    pub save_interval_secs: u64,
+    pub save_after_writes: u64,
+    /// A row stamped less than this many seconds before the saved watermark is re-read at boot:
+    /// a write is stamped when it is planned and committed a moment later, so a row can be older
+    /// than the watermark and still missing from (or stale in) the saved graph. Must exceed the
+    /// longest plan-to-commit delay (an embedding call is the slow part).
+    pub replay_margin_secs: u64,
+}
+
+impl Default for VectorConfig {
+    fn default() -> Self {
+        Self {
+            scalar: VectorScalar::F32,
+            persist: true,
+            dir: String::new(),
+            save_interval_secs: 300,
+            save_after_writes: 50_000,
+            replay_margin_secs: 120,
+        }
+    }
 }
 
 /// Which lexical profile the keyword arm runs under.

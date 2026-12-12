@@ -155,6 +155,15 @@ pub enum FeedbackAction {
     Retire(Vec<uuid::Uuid>),
 }
 
+/// What boot decided about the lexical index file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LexicalBoot {
+    /// The file was complete as of the table's current fingerprint: kept as it is.
+    Current,
+    /// The file could not be trusted (reason given) and was refilled from the table.
+    Rebuilt { reason: String, rows: usize },
+}
+
 /// Top-level engine that owns all subsystems of the Ecphoria context lake.
 pub struct EcphoriaEngine {
     config: CoreConfig,
@@ -165,6 +174,17 @@ pub struct EcphoriaEngine {
     memory_store: Arc<MemoryStore>,
     /// Vector index over memories only (kept separate from event embeddings).
     memory_index: Arc<ScopedVectorIndex>,
+    /// How `memory_index` was obtained at boot (loaded from a saved file, or rebuilt and why).
+    vector_boot: VectorBoot,
+    /// `memory_index.mutations()` as of the last save (or of boot, when nothing needed saving).
+    vector_saved_mutations: std::sync::atomic::AtomicU64,
+    vector_saved_at: parking_lot::Mutex<std::time::Instant>,
+    /// `memory_index.replaced()` as last looked at (see `note_vector_replacements`).
+    vector_replaced_seen: std::sync::atomic::AtomicU64,
+    /// The lexical index lives in a file (not `:memory:`), so a clean-shutdown marker can be kept.
+    lexical_file_backed: bool,
+    /// What boot did with the lexical index file.
+    lexical_boot: LexicalBoot,
     /// Inverted (FTS5) index over memories — the lexical arm of hybrid retrieval. Advisory: it
     /// yields candidate ids that are re-read from `memory_store` under the active/scope filter.
     lexical_index: Arc<LexicalIndex>,
@@ -267,36 +287,33 @@ impl EcphoriaEngine {
 
         // Initialize memory-cognition store (bi-temporal facts) + its dedicated vector index
         let memory_path = Path::new(&config.memory.cognition.db_path);
+        // A store that cannot be opened is a start-up error, never an empty one in memory: the
+        // file is locked by another process, unreadable, or a migration failed. Carrying on would
+        // serve an empty knowledge base, lose every write at the next restart, and reconcile the
+        // on-disk indexes (lexical, vectors) against a table with no rows, emptying them.
         let memory_store = Arc::new(
-            MemoryStore::open(memory_path, config.memory.cognition.read_pool_size).unwrap_or_else(
+            MemoryStore::open(memory_path, config.memory.cognition.read_pool_size).map_err(
                 |e| {
-                    tracing::warn!(error = %e, "falling back to in-memory cognition store");
-                    MemoryStore::new()
+                    tracing::error!(
+                        error = %e, path = %memory_path.display(),
+                        "the cognition store cannot be opened; refusing to start on an empty one"
+                    );
+                    e
                 },
-            ),
+            )?,
         );
         // Vector index for memories, partitioned by exact scope so per-scope recall isn't starved
         // by a global top-K post-filter (see [`ScopedVectorIndex`]).
-        let memory_index = Arc::new(ScopedVectorIndex::with_dimension(
-            config.embedding.dimension,
-        ));
-        // Rebuild the in-memory vector index from persisted embeddings (no provider call).
-        match memory_store.load_active_with_embeddings().await {
-            Ok(rows) => {
-                let n = rows.len();
-                for (mem, emb) in rows {
-                    let key = crate::memory::cognition::scope_partition_key(&mem.scope);
-                    let attrs = EntryAttrs::from_memory(&mem);
-                    let _ = memory_index
-                        .upsert_with_attrs(&key, &mem.to_semantic_entry(emb), attrs)
-                        .await;
-                }
-                if n > 0 {
-                    tracing::info!(memories = n, "rebuilt memory vector index from disk");
-                }
-            }
-            Err(e) => tracing::warn!(error = %e, "failed to rebuild memory index"),
-        }
+        // Load the saved vector index when there is a verified one, rebuild from the persisted
+        // embeddings otherwise (no provider call), then reconcile it with the table either way.
+        let (memory_index, vector_boot) =
+            vector_boot::boot_memory_index(&config, &memory_store).await;
+        let vector_replaced_seen = std::sync::atomic::AtomicU64::new(memory_index.replaced());
+        let vector_saved_mutations = std::sync::atomic::AtomicU64::new(match &vector_boot {
+            // Loaded and nothing to patch: the file already describes this index.
+            VectorBoot::Loaded(r) if r.inserted == 0 && r.removed == 0 => memory_index.mutations(),
+            _ => 0,
+        });
 
         // Inverted index for the lexical arm. Lives beside the cognition DuckDB file (or in
         // memory when that is), and is rebuilt from it — DuckDB stays the single source of truth,
@@ -313,9 +330,23 @@ impl EcphoriaEngine {
             }),
         );
         let lexical_ml = crate::memory::lexical_ml::MlConfig::from_config(&config.memory.lexical);
-        if let Err(e) = Self::rebuild_lexical_index(&memory_store, &lexical_index).await {
-            tracing::warn!(error = %e, "failed to rebuild lexical index");
-        }
+        let lexical_file_backed = config.memory.cognition.db_path != ":memory:";
+        let lexical_boot = match Self::boot_lexical_index(
+            &memory_store,
+            &lexical_index,
+            lexical_file_backed,
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to rebuild lexical index");
+                LexicalBoot::Rebuilt {
+                    reason: format!("failed: {e}"),
+                    rows: 0,
+                }
+            }
+        };
 
         // Search telemetry. Off unless configured: a query is text a human typed.
         let query_log = config.memory.query_log.enabled.then(|| {
@@ -588,6 +619,12 @@ impl EcphoriaEngine {
             state,
             memory_store,
             memory_index,
+            vector_boot,
+            vector_saved_mutations,
+            vector_saved_at: parking_lot::Mutex::new(std::time::Instant::now()),
+            vector_replaced_seen,
+            lexical_file_backed,
+            lexical_boot,
             lexical_index,
             lexical_ml,
             query_log,
@@ -628,31 +665,84 @@ impl EcphoriaEngine {
 
     /// Rebuild the lexical index from DuckDB, the source of truth. Returns the number indexed.
     ///
-    /// Paged so a large corpus never materializes at once. Called on startup and by
-    /// `/admin/reindex`; safe to run at any time (it clears first, so it converges rather than
-    /// accumulating duplicates).
+    /// Keyset-paged (`id > last ORDER BY id`, an index range read, so a page costs the same at the
+    /// start and at the end of the corpus) with one SQLite transaction per page, so a large
+    /// corpus is neither materialized at once nor committed row by row. Called on startup when
+    /// the on-disk index cannot be trusted and by `/admin/reindex`; safe to run at any time (it
+    /// clears first, so it converges rather than accumulating duplicates).
     async fn rebuild_lexical_index(store: &MemoryStore, index: &LexicalIndex) -> Result<usize> {
-        const PAGE: usize = 2_000;
+        const PAGE: usize = 5_000;
         index.clear()?;
-        let mut offset = 0usize;
+        let mut after: Option<String> = None;
         let mut total = 0usize;
         loop {
-            let page = store.lexical_page(offset, PAGE).await?;
-            if page.is_empty() {
-                break;
-            }
+            let (page, last) = store.lexical_page_after(after.as_deref(), PAGE).await?;
+            let Some(last) = last else { break };
             let n = page.len();
             index.upsert_batch(&page)?;
             total += n;
-            offset += n;
-            if n < PAGE {
-                break;
-            }
+            after = Some(last);
         }
         if total > 0 {
             tracing::info!(memories = total, "rebuilt lexical index from disk");
         }
         Ok(total)
+    }
+
+    /// Boot-time decision for the lexical index: keep the file as it is, or rebuild it.
+    ///
+    /// It is kept only when **all** of these hold, and rebuilt whenever one is in doubt: the file
+    /// was not migrated (layout version and profile match: `LexicalIndex::open_with`), the
+    /// previous run ended cleanly and left its "complete as of fingerprint F" marker, F equals
+    /// the fingerprint of the table now (row count, newest `updated_at`, a hash over each row's
+    /// version, scope, subject, ACL set and facets), and the row count is what the index holds.
+    /// A crash leaves no marker (it is removed as soon as it is read), so a crash rebuilds.
+    async fn boot_lexical_index(
+        store: &MemoryStore,
+        index: &LexicalIndex,
+        file_backed: bool,
+    ) -> Result<LexicalBoot> {
+        let marker = index.take_clean_marker();
+        let verdict = if !file_backed {
+            Some("the index is in memory".to_string())
+        } else if index.was_migrated() {
+            Some("layout or profile changed".to_string())
+        } else {
+            match marker {
+                None => Some("no clean-shutdown marker".to_string()),
+                Some(m) => {
+                    let now = store.lexical_fingerprint().await?;
+                    let rows = now.split(':').next().and_then(|n| n.parse::<usize>().ok());
+                    if now != m {
+                        Some("the store changed since the index was last complete".to_string())
+                    } else if rows != Some(index.len()) {
+                        Some("the index holds a different number of rows".to_string())
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+        match verdict {
+            None => {
+                tracing::info!(rows = index.len(), "lexical index is current: not rebuilt");
+                Ok(LexicalBoot::Current)
+            }
+            Some(reason) => {
+                let t0 = std::time::Instant::now();
+                let n = Self::rebuild_lexical_index(store, index).await?;
+                tracing::info!(
+                    %reason, rows = n, elapsed_ms = t0.elapsed().as_millis() as u64,
+                    "lexical index rebuilt"
+                );
+                Ok(LexicalBoot::Rebuilt { reason, rows: n })
+            }
+        }
+    }
+
+    /// What boot did with the lexical index file (kept as current, or rebuilt and why).
+    pub fn lexical_boot(&self) -> &LexicalBoot {
+        &self.lexical_boot
     }
 
     /// Rebuild the lexical index on demand (admin reindex).
@@ -1193,6 +1283,14 @@ impl EcphoriaEngine {
 
     // ── Embed & Search ────────────────────────────────────────────────
 
+    /// Use `provider` for embedding documents and queries (instead of the one `embedding.provider`
+    /// names): an embedder owned by the host application, or the synthetic one of the scale
+    /// benchmark. Its dimension must equal `embedding.dimension`, which sizes the vector index.
+    pub fn with_embedding_provider(mut self, provider: Arc<dyn EmbeddingProvider>) -> Self {
+        self.embedding = Some(provider);
+        self
+    }
+
     /// Test-only: inject an embedding provider after construction so cognition paths that require
     /// vectors (semantic dedup/merge) can be exercised without a live Ollama/OpenAI backend.
     #[cfg(test)]
@@ -1443,8 +1541,20 @@ impl EcphoriaEngine {
     /// for memory *n* depend on the effects of memories *0..n*.
     pub async fn memory_plan_with_embedding(
         &self,
+        input: MemoryInput,
+        embedding: Option<Vec<f32>>,
+    ) -> Result<(MemoryAdd, Vec<MemoryRow>)> {
+        self.memory_plan_hinted(input, embedding, None).await
+    }
+
+    /// [`Self::memory_plan_with_embedding`] with the active rows of the input's
+    /// `(scope, subject, project)` already looked up by the caller (newest valid-time first), so a
+    /// batch planner reads them in one statement instead of one per input. `None` looks them up.
+    pub(crate) async fn memory_plan_hinted(
+        &self,
         mut input: MemoryInput,
         embedding: Option<Vec<f32>>,
+        known_actives: Option<Vec<Memory>>,
     ) -> Result<(MemoryAdd, Vec<MemoryRow>)> {
         if input.scope.tenant_id.is_empty() {
             input.scope.tenant_id = "default".into();
@@ -1467,10 +1577,14 @@ impl EcphoriaEngine {
 
         // 1. Subject-based contradiction resolution (authoritative, no embedding required).
         if let Some(subject) = input.subject.clone() {
-            let actives = self
-                .memory_store
-                .find_active_by_subject(&input.scope, &subject, input.project.as_deref())
-                .await?;
+            let actives = match known_actives {
+                Some(a) => a,
+                None => {
+                    self.memory_store
+                        .find_active_by_subject(&input.scope, &subject, input.project.as_deref())
+                        .await?
+                }
+            };
             if let Some(existing) = actives.first() {
                 // Document sections (`mem_type = "chunk"`) are written by a corpus loader that
                 // states the section's audience, facets and metadata *in full* on every write:
@@ -1887,7 +2001,6 @@ impl EcphoriaEngine {
         }
         let rows = self.preserve_embeddings(rows).await?;
         self.memory_store.upsert_raw_batch(&rows).await?;
-
         let mut lexical_upserts: Vec<crate::memory::lexical::LexicalEntry> = Vec::new();
         for row in &rows {
             let scope_key = crate::memory::cognition::scope_partition_key(&row.memory.scope);
@@ -1928,6 +2041,7 @@ impl EcphoriaEngine {
             tracing::warn!(error = %e, rows = lexical_upserts.len(), "lexical batch upsert failed");
         }
         metrics::counter!("ecphoria_memories_added_total").increment(rows.len() as u64);
+        self.note_vector_replacements();
         Ok(rows.len() as u64)
     }
 
@@ -2305,6 +2419,7 @@ impl EcphoriaEngine {
                 }
             }
         }
+        self.note_vector_replacements();
         Ok(n)
     }
 
@@ -2331,9 +2446,23 @@ impl EcphoriaEngine {
             .memory_index
             .search_with_filter(&key, vector, k, &vf)
             .await?;
+        if results.is_empty() {
+            return Ok(Vec::new());
+        }
+        // One batched read for all candidates (`WHERE id IN (...)`, active rows of this exact
+        // scope that the view permits), then the same re-check as before. It used to be one
+        // `get` per hit.
+        let ids: Vec<uuid::Uuid> = results.iter().map(|r| r.entry.id).collect();
+        let mut rows: std::collections::HashMap<uuid::Uuid, _> = self
+            .memory_store
+            .get_active_by_ids(&ids, scope, view)
+            .await?
+            .into_iter()
+            .map(|m| (m.id, m))
+            .collect();
         let mut hits = Vec::with_capacity(results.len());
         for r in results {
-            if let Some(mem) = self.memory_store.get(r.entry.id).await? {
+            if let Some(mem) = rows.remove(&r.entry.id) {
                 if mem.state == MemoryState::Active
                     && view.permits_acl(mem.acl.as_deref())
                     && filter.matches_facets(
@@ -2352,6 +2481,21 @@ impl EcphoriaEngine {
             }
         }
         Ok(hits)
+    }
+
+    /// The vector arm alone: filtered k-NN in `scope`'s partition, candidates re-read from the
+    /// store and re-checked against `view` and `filter` (diagnostics and the scale benchmark; a
+    /// caller-facing search is [`Self::document_search`] / [`Self::memory_search_with_view`]).
+    pub async fn memory_vector_search(
+        &self,
+        vector: &[f32],
+        scope: &MemoryScope,
+        k: usize,
+        filter: &SearchFilter,
+        view: &AclView,
+    ) -> Result<Vec<MemoryHit>> {
+        self.memory_index_search(vector, scope, k, filter, view)
+            .await
     }
 
     /// Reciprocal Rank Fusion constant (standard default).
@@ -5017,15 +5161,9 @@ impl EcphoriaEngine {
         }
 
         // Rebuild the memory vector index from the restored memories (no provider call).
-        if let Ok(rows) = self.memory_store.load_active_with_embeddings().await {
-            for (mem, emb) in rows {
-                let key = crate::memory::cognition::scope_partition_key(&mem.scope);
-                let attrs = EntryAttrs::from_memory(&mem);
-                let _ = self
-                    .memory_index
-                    .upsert_with_attrs(&key, &mem.to_semantic_entry(emb), attrs)
-                    .await;
-            }
+        // The restore replaced the whole table, so nothing the index held can be trusted.
+        if let Err(e) = self.rebuild_memory_index().await {
+            tracing::warn!(error = %e, "failed to rebuild the memory vector index after restore");
         }
 
         tracing::info!(path = %dir.display(), "restore complete");
@@ -5233,6 +5371,11 @@ impl EcphoriaEngine {
     /// so it can be called on a live `Arc<Engine>` (periodically and on SIGTERM); no-op for an
     /// in-memory index dir. (The memory-cognition vector index is rebuilt from DuckDB, so it's safe.)
     pub async fn persist(&self) -> Result<()> {
+        // The memory layer's vector index is rebuildable, but a verified saved copy turns a
+        // restart from "parse every embedding" into "load a file and patch the difference".
+        if let Err(e) = self.persist_memory_index().await {
+            tracing::warn!(error = %e, "failed to save the memory vector index");
+        }
         let index_dir = self.config.memory.semantic.index_dir.clone();
         if index_dir.is_empty() || index_dir == ":memory:" {
             return Ok(());
@@ -5420,6 +5563,10 @@ mod agentic;
 
 mod documents;
 pub use documents::*;
+mod vector_boot;
+pub use vector_boot::{ReconcileReport, VectorBoot};
+#[cfg(test)]
+mod vector_persist_tests;
 
 #[cfg(test)]
 mod tests;

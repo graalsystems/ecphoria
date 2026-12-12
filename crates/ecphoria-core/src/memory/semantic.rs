@@ -9,6 +9,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use super::acl::{AclView, SearchFilter};
+use crate::config::VectorScalar;
 
 /// What the vector predicate needs to decide about an entry **without a DuckDB round trip**: the
 /// ACL set id and the interned facets that [`SearchFilter`] can constrain.
@@ -174,20 +175,45 @@ pub struct SearchResult {
     pub score: f32,
 }
 
+/// Graph parameters shared by every index (they are not stored in a saved file's header, so a
+/// saved index is only trusted when these are the ones it was built with: see `vector_persist`).
+pub(super) const HNSW_CONNECTIVITY: usize = 16;
+
+pub(super) fn index_options(dimension: usize, scalar: VectorScalar) -> usearch::ffi::IndexOptions {
+    usearch::ffi::IndexOptions {
+        dimensions: dimension,
+        metric: usearch::ffi::MetricKind::Cos,
+        quantization: scalar_kind(scalar),
+        connectivity: HNSW_CONNECTIVITY,
+        expansion_add: 128,
+        expansion_search: 64,
+        multi: false,
+    }
+}
+
+pub(super) fn scalar_kind(scalar: VectorScalar) -> usearch::ffi::ScalarKind {
+    match scalar {
+        VectorScalar::F32 => usearch::ffi::ScalarKind::F32,
+        VectorScalar::F16 => usearch::ffi::ScalarKind::F16,
+        VectorScalar::I8 => usearch::ffi::ScalarKind::I8,
+    }
+}
+
 /// Vector storage backed by USearch HNSW index.
 pub struct SemanticStore {
-    index: Mutex<usearch::Index>,
+    pub(super) index: Mutex<usearch::Index>,
     /// Maps USearch u64 key → EntryMetadata (no embedding — stored only in USearch)
-    entries: DashMap<u64, EntryMetadata>,
+    pub(super) entries: DashMap<u64, EntryMetadata>,
     /// Maps UUID → USearch u64 key
-    uuid_to_key: DashMap<Uuid, u64>,
+    pub(super) uuid_to_key: DashMap<Uuid, u64>,
     /// Filter attributes per key (ACL set + facets), consulted by the filtered k-NN predicate.
     /// Written **before** the vector is added to the HNSW graph, so a concurrent search can never
     /// reach a key whose attributes are not yet known (it would otherwise read as unrestricted).
-    attrs: DashMap<u64, EntryAttrs>,
+    pub(super) attrs: DashMap<u64, EntryAttrs>,
     /// Auto-incrementing key counter
-    next_key: AtomicU64,
-    dimension: usize,
+    pub(super) next_key: AtomicU64,
+    pub(super) dimension: usize,
+    pub(super) scalar: VectorScalar,
 }
 
 impl std::fmt::Debug for SemanticStore {
@@ -202,15 +228,12 @@ impl std::fmt::Debug for SemanticStore {
 impl SemanticStore {
     /// Create a new semantic store with the given vector dimension.
     pub fn with_dimension(dimension: usize) -> crate::Result<Self> {
-        let options = usearch::ffi::IndexOptions {
-            dimensions: dimension,
-            metric: usearch::ffi::MetricKind::Cos,
-            quantization: usearch::ffi::ScalarKind::F32,
-            connectivity: 16,
-            expansion_add: 128,
-            expansion_search: 64,
-            multi: false,
-        };
+        Self::with_options(dimension, VectorScalar::F32)
+    }
+
+    /// Create a store with the given dimension and stored scalar kind.
+    pub fn with_options(dimension: usize, scalar: VectorScalar) -> crate::Result<Self> {
+        let options = index_options(dimension, scalar);
 
         let index = usearch::Index::new(&options)
             .map_err(|e| crate::Error::Storage(format!("failed to create index: {e}")))?;
@@ -226,7 +249,13 @@ impl SemanticStore {
             attrs: DashMap::new(),
             next_key: AtomicU64::new(1),
             dimension,
+            scalar,
         })
+    }
+
+    /// The scalar kind vectors are stored as.
+    pub fn scalar(&self) -> VectorScalar {
+        self.scalar
     }
 
     /// Create a new semantic store with default dimension (768).
@@ -272,6 +301,41 @@ impl SemanticStore {
         entry: &SemanticEntry,
         attrs: EntryAttrs,
     ) -> crate::Result<()> {
+        self.upsert_inner(entry, attrs).await.map(|_| ())
+    }
+
+    /// Whether `new` differs from the vector stored under `key` by more than the stored scalar
+    /// kind's own rounding (an unreadable stored vector counts as different).
+    fn vector_differs(&self, key: u64, new: &[f32]) -> bool {
+        let mut old = vec![0.0_f32; self.dimension];
+        let index = self.index.lock();
+        match index.get(key, &mut old) {
+            Ok(n) if n > 0 => {}
+            _ => return true,
+        }
+        drop(index);
+        let dot: f32 = old.iter().zip(new).map(|(a, b)| a * b).sum();
+        let na: f32 = old.iter().map(|a| a * a).sum::<f32>().sqrt();
+        let nb: f32 = new.iter().map(|b| b * b).sum::<f32>().sqrt();
+        if na == 0.0 || nb == 0.0 {
+            return na != nb;
+        }
+        let tolerance = match self.scalar {
+            VectorScalar::F32 => 1e-6,
+            VectorScalar::F16 => 1e-4,
+            VectorScalar::I8 => 2e-3,
+        };
+        1.0 - dot / (na * nb) > tolerance
+    }
+
+    /// [`Self::upsert_with_attrs`]; returns whether it **replaced the stored vector of an id with
+    /// a different one** (a re-embedding, a changed text): what a saved copy of the graph cannot
+    /// know about.
+    pub(super) async fn upsert_inner(
+        &self,
+        entry: &SemanticEntry,
+        attrs: EntryAttrs,
+    ) -> crate::Result<bool> {
         if entry.embedding.len() != self.dimension {
             return Err(crate::Error::Storage(format!(
                 "embedding dimension mismatch: expected {}, got {}",
@@ -281,6 +345,11 @@ impl SemanticStore {
         }
 
         // Remove old entry if exists
+        let mut replaced = false;
+        let previous = self.uuid_to_key.get(&entry.id).map(|k| *k.value());
+        if let Some(old_key) = previous {
+            replaced = self.vector_differs(old_key, &entry.embedding);
+        }
         if let Some((_, old_key)) = self.uuid_to_key.remove(&entry.id) {
             let index = self.index.lock();
             let _ = index.remove(old_key);
@@ -303,7 +372,8 @@ impl SemanticStore {
             },
         );
 
-        // Add to USearch index
+        // Add to USearch index. The key map is filled under the same lock, so a snapshot taken
+        // under it (see `vector_persist`) never sees a vector without its id.
         let added = {
             let index = self.index.lock();
             // Ensure capacity
@@ -314,20 +384,23 @@ impl SemanticStore {
             } else {
                 Ok(())
             };
-            reserve.and_then(|()| {
-                index
-                    .add(key, &entry.embedding)
-                    .map_err(|e| crate::Error::Storage(format!("add to index failed: {e}")))
-            })
+            reserve
+                .and_then(|()| {
+                    index
+                        .add(key, &entry.embedding)
+                        .map_err(|e| crate::Error::Storage(format!("add to index failed: {e}")))
+                })
+                .map(|()| {
+                    self.uuid_to_key.insert(entry.id, key);
+                })
         };
         if let Err(e) = added {
             self.attrs.remove(&key);
             self.entries.remove(&key);
             return Err(e);
         }
-        self.uuid_to_key.insert(entry.id, key);
 
-        Ok(())
+        Ok(replaced)
     }
 
     /// Replace the filter attributes of an entry in place (an ACL or facet change that does not
@@ -557,15 +630,7 @@ impl SemanticStore {
 
         let index_path = dir.join("index.usearch");
         let index_str = index_path.to_string_lossy();
-        let options = usearch::ffi::IndexOptions {
-            dimensions: meta.dimension,
-            metric: usearch::ffi::MetricKind::Cos,
-            quantization: usearch::ffi::ScalarKind::F32,
-            connectivity: 16,
-            expansion_add: 128,
-            expansion_search: 64,
-            multi: false,
-        };
+        let options = index_options(meta.dimension, VectorScalar::F32);
         let index = usearch::Index::new(&options)
             .map_err(|e| crate::Error::Storage(format!("create index: {e}")))?;
         index
@@ -589,6 +654,7 @@ impl SemanticStore {
             attrs: DashMap::new(),
             next_key: AtomicU64::new(meta.next_key),
             dimension: meta.dimension,
+            scalar: VectorScalar::F32,
         })
     }
 
@@ -605,15 +671,7 @@ impl SemanticStore {
 
         let index_path = dir.join("index.usearch");
         let index_str = index_path.to_string_lossy();
-        let options = usearch::ffi::IndexOptions {
-            dimensions: meta.dimension,
-            metric: usearch::ffi::MetricKind::Cos,
-            quantization: usearch::ffi::ScalarKind::F32,
-            connectivity: 16,
-            expansion_add: 128,
-            expansion_search: 64,
-            multi: false,
-        };
+        let options = index_options(meta.dimension, VectorScalar::F32);
         let new_index = usearch::Index::new(&options)
             .map_err(|e| crate::Error::Storage(format!("create index: {e}")))?;
         new_index
@@ -739,19 +797,29 @@ impl MultiModalStore {
 /// search only ever traverses vectors that already belong to the caller's partition — no
 /// oversample, no starvation. Partitions are created lazily and share one dimension.
 pub struct ScopedVectorIndex {
-    dimension: usize,
-    partitions: DashMap<String, std::sync::Arc<SemanticStore>>,
+    pub(super) dimension: usize,
+    pub(super) scalar: VectorScalar,
+    pub(super) partitions: DashMap<Arc<str>, Arc<SemanticStore>>,
     /// id → partition key, so `delete(id)` can route without the caller knowing the scope, and a
-    /// re-scoped upsert can evict the stale copy from its old partition.
-    id_partition: DashMap<Uuid, String>,
+    /// re-scoped upsert can evict the stale copy from its old partition. The key is shared with
+    /// `partitions` (one allocation per scope, not one per entry).
+    pub(super) id_partition: DashMap<Uuid, Arc<str>>,
     /// Shared by every partition's attribute rows.
     interner: Interner,
+    /// Writes (upserts, deletes, attribute changes) since the process started: the persistence
+    /// loop compares it with the value at the last save to know whether anything changed.
+    mutations: AtomicU64,
+    /// Times an indexed id had its vector replaced by a different one. A saved copy of the graph
+    /// holds the old vector and nothing in the rows says so (a re-embedding leaves `updated_at`
+    /// alone), so the engine invalidates the saved file when this moves.
+    replaced: AtomicU64,
 }
 
 impl std::fmt::Debug for ScopedVectorIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ScopedVectorIndex")
             .field("dimension", &self.dimension)
+            .field("scalar", &self.scalar)
             .field("partitions", &self.partitions.len())
             .field("entries", &self.id_partition.len())
             .finish()
@@ -761,24 +829,66 @@ impl std::fmt::Debug for ScopedVectorIndex {
 impl ScopedVectorIndex {
     /// Create an empty partitioned index; every partition is created with `dimension`.
     pub fn with_dimension(dimension: usize) -> Self {
+        Self::with_options(dimension, VectorScalar::F32)
+    }
+
+    /// [`Self::with_dimension`] with a chosen stored scalar kind.
+    pub fn with_options(dimension: usize, scalar: VectorScalar) -> Self {
         Self {
             dimension,
+            scalar,
             partitions: DashMap::new(),
             id_partition: DashMap::new(),
             interner: Interner::default(),
+            mutations: AtomicU64::new(0),
+            replaced: AtomicU64::new(0),
         }
     }
 
-    fn partition(&self, key: &str) -> std::sync::Arc<SemanticStore> {
+    /// How many times an indexed id has had its vector replaced by a different one.
+    pub fn replaced(&self) -> u64 {
+        self.replaced.load(Ordering::Relaxed)
+    }
+
+    pub fn dimension(&self) -> usize {
+        self.dimension
+    }
+
+    pub fn scalar(&self) -> VectorScalar {
+        self.scalar
+    }
+
+    /// Number of writes applied so far (monotonic; not persisted).
+    pub fn mutations(&self) -> u64 {
+        self.mutations.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn bump(&self) {
+        self.mutations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn partition(&self, key: &str) -> Arc<SemanticStore> {
+        if let Some(p) = self.partitions.get(key) {
+            return p.clone();
+        }
         self.partitions
-            .entry(key.to_string())
+            .entry(Arc::from(key))
             .or_insert_with(|| {
-                std::sync::Arc::new(
-                    SemanticStore::with_dimension(self.dimension)
+                Arc::new(
+                    SemanticStore::with_options(self.dimension, self.scalar)
+                        .or_else(|_| SemanticStore::with_options(self.dimension, VectorScalar::F32))
                         .unwrap_or_else(|_| SemanticStore::new()),
                 )
             })
             .clone()
+    }
+
+    /// Partition key as the shared allocation (the one `partitions` holds).
+    pub(super) fn partition_key(&self, key: &str) -> Arc<str> {
+        self.partitions
+            .get(key)
+            .map(|e| e.key().clone())
+            .unwrap_or_else(|| Arc::from(key))
     }
 
     /// Upsert `entry` into partition `key`. If the id previously lived in another partition (its
@@ -796,15 +906,20 @@ impl ScopedVectorIndex {
         attrs: EntryAttrs,
     ) -> crate::Result<()> {
         let attrs = attrs.interned(&self.interner);
-        if let Some(prev) = self.id_partition.get(&entry.id) {
-            if prev.value() != key {
-                if let Some(store) = self.partitions.get(prev.value()) {
+        let prev = self.id_partition.get(&entry.id).map(|p| p.value().clone());
+        if let Some(prev) = prev {
+            if &*prev != key {
+                if let Some(store) = self.partitions.get(&*prev) {
                     let _ = store.delete(entry.id).await;
                 }
             }
         }
-        self.partition(key).upsert_with_attrs(entry, attrs).await?;
-        self.id_partition.insert(entry.id, key.to_string());
+        let store = self.partition(key);
+        if store.upsert_inner(entry, attrs).await? {
+            self.replaced.fetch_add(1, Ordering::Relaxed);
+        }
+        self.id_partition.insert(entry.id, self.partition_key(key));
+        self.bump();
         Ok(())
     }
 
@@ -815,9 +930,33 @@ impl ScopedVectorIndex {
         let Some(key) = self.id_partition.get(&id).map(|k| k.value().clone()) else {
             return false;
         };
+        // Not a `bump`: attributes are never written to a saved index (boot re-derives them from
+        // the rows), so changing one makes nothing a save would contain stale.
         self.partitions
-            .get(&key)
+            .get(&*key)
             .is_some_and(|store| store.set_attrs(id, attrs))
+    }
+
+    /// Drop every entry and partition (a restore that replaces the whole corpus).
+    pub fn clear(&self) {
+        self.partitions.clear();
+        self.id_partition.clear();
+        self.bump();
+    }
+
+    /// The partition an id lives in, if indexed.
+    pub fn partition_of(&self, id: Uuid) -> Option<Arc<str>> {
+        self.id_partition.get(&id).map(|p| p.value().clone())
+    }
+
+    /// Whether an id is indexed.
+    pub fn contains(&self, id: Uuid) -> bool {
+        self.id_partition.contains_key(&id)
+    }
+
+    /// Ids currently indexed.
+    pub fn ids(&self) -> Vec<Uuid> {
+        self.id_partition.iter().map(|e| *e.key()).collect()
     }
 
     /// Filtered k-NN within a partition (see [`SemanticStore::search_with_filter`]).
@@ -828,7 +967,7 @@ impl ScopedVectorIndex {
         k: usize,
         vf: &VectorFilter<'_>,
     ) -> crate::Result<Vec<SearchResult>> {
-        match self.partitions.get(key) {
+        match self.partitions.get(key).map(|p| p.clone()) {
             Some(store) => store.search_with_filter(vector, k, vf).await,
             None => Ok(vec![]),
         }
@@ -841,7 +980,7 @@ impl ScopedVectorIndex {
         vector: &[f32],
         k: usize,
     ) -> crate::Result<Vec<SearchResult>> {
-        match self.partitions.get(key) {
+        match self.partitions.get(key).map(|p| p.clone()) {
             Some(store) => store.search(vector, k).await,
             None => Ok(vec![]),
         }
@@ -850,9 +989,11 @@ impl ScopedVectorIndex {
     /// Delete an entry by id, routing to its partition via the id→partition map.
     pub async fn delete(&self, id: Uuid) -> crate::Result<()> {
         if let Some((_, key)) = self.id_partition.remove(&id) {
-            if let Some(store) = self.partitions.get(&key) {
+            let store = self.partitions.get(&*key).map(|p| p.clone());
+            if let Some(store) = store {
                 store.delete(id).await?;
             }
+            self.bump();
         }
         Ok(())
     }

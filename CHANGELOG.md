@@ -2,6 +2,30 @@
 
 All notable changes to Ecphoria will be documented in this file.
 
+## [Unreleased]
+
+### Features
+
+- *(memory)* The memory-layer vector index is saved (`<memories.duckdb>.vectors/`, atomic rename, `header.json` written last) and verified on load: kind, format version, dimension, scalar, metric, connectivity, file sizes, graph metadata, duplicate ids. Any refusal is a logged rebuild, never a crash. At boot the index is reconciled against `memories` by keyset paging (rows added, expired or re-permissioned after the save are fixed; rows within `memory.vector.replay_margin_secs` of the save are re-read). A re-embedding invalidates the saved copy. Periodic and shutdown saves; `[memory.vector]` settings.
+- *(memory)* `memory.vector.scalar` = `f32` | `f16` | `i8` (changing it rebuilds the index). Measured memory and recall in `docs/benchmarks-kb.md`.
+- *(lexical)* The FTS5 index is kept across a clean restart (fingerprint of the active rows) and rebuilt after a crash or a profile change by keyset paging, 5 000 rows per transaction, instead of an OFFSET walk.
+- *(documents)* Batch ingest looks up the existing sections of a whole batch in one query per 1 000 documents instead of two queries per document or section (per-document lookups scaled with the corpus: 7.6 ms each at 80k rows).
+- *(bench)* `examples/kb_scale.rs`: document + ACL scale benchmark (ingest, RSS, restart with and without the saved index, latency percentiles, recall@10 against an exact search, leak check).
+
+### Fixes
+
+- *(engine)* A cognition store that cannot be opened (the file is locked by another process, unreadable, or a migration failed) now **stops the start**. It used to fall back, with a warning, to an empty store in memory: the server answered as if the knowledge base were empty, lost every write at the next restart, and reconciled the on-disk lexical and vector indexes against a table with no rows, emptying them.
+- *(memory)* A restore from backup invalidates the saved vector index, so a crash before the next save rebuilds it instead of reconciling it against the restored rows.
+
+### Performance
+
+- *(search)* The candidate re-read (`get_active_by_ids`) no longer carries the caller's ACL in its SQL and passes the wanted ids as one joined parameter. With `acl_set IN (<the caller's sets>)` in the statement DuckDB stopped using the key and evaluated the list on every row: re-reading six candidates took 300 ms for a caller holding a thousand sets, 2 ms without. The permission check is unchanged: every row read is checked against the ACL it carries. Hybrid search p50 on the synthetic 200k corpus: 440 ms to 125 ms (`docs/benchmarks-kb.md`).
+- *(memory)* Index entries no longer carry a copy of the content or metadata (it is read from DuckDB on a hit); `memory_index_search` reads its candidates with one query instead of one per hit.
+
+### Documentation
+
+- Per-document permissions (`docs/security.md`, `docs/threat-model.md`), the Documents API request and response schemas and the re-embed route in `docs/openapi.yaml`, the error envelope and timeouts in `docs/api-reference.md`, vector index persistence and sizing in `docs/deployment.md`, the service role over MCP in `docs/connect-claude.md`, the external-index contract in `docs/integrations/tranibor.md`.
+
 ## [0.2.10] - 2026-12-09
 
 ### Security

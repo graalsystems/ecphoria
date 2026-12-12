@@ -43,6 +43,15 @@ db_path = "./data/state.db"
 # languages = ["fr", "en"]       # languages a query is expanded and matched in
 # default_language = ""          # row without a doc_lang facet: "" = best of every language | "fr" | "none"
 
+# The memory layer's vector index is saved to <memories.duckdb>.vectors/ and verified at boot, so a
+# restart does not re-parse every embedding. Derived data: any problem means a logged rebuild.
+[memory.vector]
+# scalar = "f32"                 # "f32" | "f16" | "i8"; smaller = less RAM, lower recall (docs/benchmarks-kb.md). A change rebuilds.
+# persist = true
+# save_interval_secs = 300       # periodic save when something changed (0 = on shutdown only)
+# save_after_writes = 50000
+# replay_margin_secs = 120       # rows this close to the save are re-read at boot
+
 # Per-tenant rules over what may be written: attribution, and the shape of typed facts.
 # Both are off by default — see docs/facts.md.
 [memory.governance]

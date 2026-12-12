@@ -328,6 +328,66 @@ LLM fact extraction and graph auto-population are opt-in.
 | `memory.cognition.contradiction_review` | `ECPHORIA_MEMORY__COGNITION__CONTRADICTION_REVIEW` | `false` | HITL: contradictions queue for review instead of auto-superseding |
 | `memory.cognition.decay_interval_secs` | `ECPHORIA_MEMORY__COGNITION__DECAY_INTERVAL_SECS` | `0` | Leader forgets decayed memories on this interval (0 = off) |
 
+### Memory — vector index
+
+The memory layer's HNSW index is **derived** from DuckDB, never a source of truth. It is saved
+to `<memories.duckdb>.vectors/` (written under a temporary name and renamed, with a `header.json`
+written last as the commit record) and loaded at boot, so a restart costs a verification and a
+diff against the table instead of re-parsing every embedding. ACL and facet attributes are **not**
+saved: boot re-derives them from the rows, so they cannot drift from the table.
+
+| Setting | Env Var | Default | Description |
+|---------|---------|---------|-------------|
+| `memory.vector.scalar` | `ECPHORIA_MEMORY__VECTOR__SCALAR` | `f32` | Stored precision: `f32`, `f16` or `i8`. Changing it rebuilds the index at the next start (the header records it) |
+| `memory.vector.persist` | `ECPHORIA_MEMORY__VECTOR__PERSIST` | `true` | Save and load the index |
+| `memory.vector.dir` | `ECPHORIA_MEMORY__VECTOR__DIR` | `""` | Save directory; empty = next to the cognition database; `:memory:` disables |
+| `memory.vector.save_interval_secs` | `ECPHORIA_MEMORY__VECTOR__SAVE_INTERVAL_SECS` | `300` | Periodic save when something changed (0 = on shutdown only) |
+| `memory.vector.save_after_writes` | `ECPHORIA_MEMORY__VECTOR__SAVE_AFTER_WRITES` | `50000` | Also save after this many index writes |
+| `memory.vector.replay_margin_secs` | `ECPHORIA_MEMORY__VECTOR__REPLAY_MARGIN_SECS` | `120` | Rows written this close to the save's watermark are re-read at boot (clock skew and in-flight writes) |
+
+What happens at boot, in order: the header is checked (kind, format version, dimension, scalar,
+metric, connectivity, file sizes, the graph's own metadata, no duplicate ids); **any** refusal is a
+logged rebuild from DuckDB, never a crash. Then the index is reconciled against the table by keyset
+paging: rows added after the save are inserted, rows expired or deleted are removed, rows whose
+permissions or facets changed are updated in place, and rows rewritten within the replay margin are
+re-read. A re-embedding (model change) invalidates the saved copy the first time it happens after a
+save, so a crash before the next save rebuilds rather than serving stale vectors. A crash costs, at
+worst, a rebuild; correctness never depends on the saved files.
+
+The lexical (FTS5) index is kept across a **clean** restart when its fingerprint of the active rows
+matches; a crash, a profile change or any divergence rebuilds it, 5 000 rows per transaction.
+
+**One process per data directory.** The cognition database is opened by one process at a time. A
+second process on the same directory, an unreadable file or a failed migration **stops the start**
+with the reason in the log. Earlier versions fell back to an empty store in memory and went on: the
+node answered as if the base were empty and emptied its on-disk indexes against it.
+
+**During a bulk load.** A save writes the whole index of a scope and holds that scope's lock while
+it does, so searches and writes on that scope wait for it. With the default
+`save_after_writes = 50000`, a loader writing about a thousand sections a second triggers one every
+minute or so, each larger than the last. The cost of that was not measured here. For an initial load
+of millions of sections, raising `save_after_writes` (or setting it to `0` and relying on the
+interval and the shutdown save) trades a longer reconcile after a crash for fewer saves.
+
+**Clusters.** Each node keeps its own saved index. The Raft log and `last_applied` are persistent;
+the engine reconciles its index against DuckDB at construction and Raft then replays the log
+idempotently on top. Installing a snapshot clears and rebuilds the index. The Raft log format is
+unchanged.
+
+**Memory sizing.** Measured figures (synthetic corpus, 384 dimensions, see
+[`benchmarks-kb.md`](benchmarks-kb.md#scale-and-acls-synthetic-corpus)); RSS after a cold start with the saved index:
+| sections (384-d) | f32 | f16 | i8 |
+|---|---|---|---|
+| 200k | 599 MB | 436 MB | 375 MB |
+| 1M | 2 744 MB | not run | not run |
+
+That is about 2.7 MB of resident memory per 1 000 sections at f32 (plus up to 1.5x while ingesting),
+and about 6 MB of disk per 1 000 sections (about half of it DuckDB, which keeps the embeddings as JSON text,
+a quarter the vector file, a quarter the FTS5 index). Restart: 2.5 s (200k) and 21 s (1M) with the saved
+index and nothing written since, against 123 s and 1 148 s without it. A bulk load immediately before a
+restart makes the margin re-read the last two minutes of rows. Latency, recall and the caveats are in the
+benchmark; it is a synthetic corpus and sizes the engine only.
+
 ### Memory — promotion (webhook events → memories)
 
 Webhook deliveries land in the episodic store, which is SQL-queryable but invisible to
@@ -409,7 +469,8 @@ default_language = ""         # language of a row with no `doc_lang` facet
 `contrat`, `fin`; `v1.2.3`, `PROJ-1234`, `a_b` are untouched. The query side and the second stage
 apply the same rule.
 
-**Upgrade note.** The lexical index is advisory and is rebuilt from the memory store on every boot.
+**Upgrade note.** The lexical index is advisory. It is kept across a clean restart and rebuilt from the memory store
+after a crash, a layout change or a profile change (see [Memory — vector index](#memory--vector-index)).
 This version changes the index layout (edge punctuation, profile marker), so the **first boot after
 upgrading rebuilds it** (a profile change does the same). The cost scales with the corpus, and
 search answers from the rebuilt index only when it is done. Nothing is lost; no action is needed
