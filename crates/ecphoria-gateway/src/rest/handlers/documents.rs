@@ -521,16 +521,29 @@ pub async fn document_prune(
 ///
 /// `POST /api/v1/documents { "path": "docs/runbook.md", "content": "# ...", "valid_from": "..." }`
 ///
-/// The original single-document route, kept as it was (local write; the batch route is the one
-/// that replicates through Raft). Chunking happens server-side deliberately: the removal sweep has
-/// to compare against what is already stored, so a client cannot do it correctly on its own.
+/// The original single-document route. It is a one-item batch: the same writer-role check, the
+/// same read-only planning (`document_plan_batch`) and the same write (`write_groups`: a local
+/// apply on a single node, Raft `MemoryUpsert` entries in a cluster) as `POST /documents/batch`,
+/// so followers receive what the leader writes. Unlike the batch route `project` stays
+/// optional (absent: sections are stored without one, as this route always did), and the
+/// response keeps its original shape: the counts of that one document, flat.
+///
+/// As for the batch route, the request states the audience and facets in full: no `acl` here is
+/// "unrestricted", and an unchanged re-ingest confirms without writing a version.
+///
+/// Chunking happens server-side deliberately: the removal sweep has to compare against what is
+/// already stored, so a client cannot do it correctly on its own.
 pub async fn document_ingest(
     State(engine): State<Arc<EcphoriaEngine>>,
     auth: Auth,
     tenant_header: Tenant,
+    cluster: Cluster,
     axum::Json(req): axum::Json<DocumentIngestRequest>,
 ) -> Response {
     bump("document_ingest");
+    if let Err(r) = require(&auth, WRITERS, "write documents") {
+        return r;
+    }
     if req.path.trim().is_empty() {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -553,35 +566,62 @@ pub async fn document_ingest(
         req.agent_id.as_deref(),
         req.session_id.as_deref(),
     );
-    let mut opts = ecphoria_core::ingest::chunk::ChunkOptions::default();
-    if let Some(n) = req.target_chars.filter(|n| *n > 0) {
-        opts.target_chars = n;
-        opts.max_chars = opts.max_chars.max(n * 2);
-    }
-    match engine
-        .document_ingest(
-            ecphoria_core::engine::DocumentIngest {
-                path: &req.path,
-                content: &req.content,
-                metadata: req
-                    .metadata
-                    .clone()
-                    .unwrap_or_else(|| serde_json::json!({})),
-                valid_from: req.valid_from,
-                project: req.project.as_deref(),
-            },
-            &scope,
-            &opts,
-        )
+    let project = req
+        .project
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
+    let item = DocumentBatchItem {
+        path: req.path.clone(),
+        content: req.content.clone(),
+        valid_from: req.valid_from,
+        acl: None,
+        facets: DocumentFacetsIn::default(),
+        metadata: req
+            .metadata
+            .clone()
+            .unwrap_or_else(|| serde_json::json!({})),
+    };
+    let plan = match engine
+        .document_plan_batch(&scope, &project, req.target_chars, vec![item])
         .await
     {
-        Ok(r) => api_ok(serde_json::to_value(r).unwrap_or_default()),
-        Err(e) => api_error(
+        Ok(p) => p,
+        Err(e) => return memory_error(e),
+    };
+    let DocumentBatchPlan {
+        results,
+        errors,
+        groups,
+    } = plan;
+    // A document the planner refuses (a `#` in the path, a failed validation) is a client error.
+    if let Some(e) = errors.into_iter().next() {
+        return api_error(StatusCode::BAD_REQUEST, "DOCUMENT_ERROR", e.error);
+    }
+    if let Err(r) = write_groups(&engine, cluster, groups).await {
+        return r;
+    }
+    let Some(result) = results.into_iter().next() else {
+        return api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "DOCUMENT_ERROR",
-            e.to_string(),
-        ),
+            "the planner returned no result".into(),
+        );
+    };
+    for (outcome, n) in [
+        ("inserted", result.inserted),
+        ("superseded", result.superseded),
+        ("confirmed", result.confirmed),
+        ("updated", result.updated),
+        ("removed", result.removed),
+    ] {
+        if n > 0 {
+            metrics::counter!("ecphoria_documents_sections_total", "outcome" => outcome)
+                .increment(n as u64);
+        }
     }
+    api_ok(serde_json::to_value(result).unwrap_or_default())
 }
 
 // ── POST /documents/search ──────────────────────────────────────────────────────────────────
@@ -762,8 +802,11 @@ pub struct StatsQuery {
 ///
 /// `GET /api/v1/documents/stats?project=kb`
 ///
-/// Counts only: no path, title or ACL is returned, so it is open to every role that may read at
-/// all. `restricted` counts documents (not sections) that carry an ACL, the empty one included.
+/// Counts only: no path, title or ACL is returned. `writer`, `service` and `admin` (and a
+/// deployment without auth) count everything, `restricted` included (documents, not sections,
+/// that carry an ACL, the empty one included). A `reader` asserts no principals, so it counts only
+/// the unrestricted documents: `restricted` is 0 and a source or container that holds only
+/// restricted documents is absent.
 pub async fn documents_stats(
     State(engine): State<Arc<EcphoriaEngine>>,
     auth: Auth,
@@ -784,7 +827,13 @@ pub async fn documents_stats(
         return invalid(problems);
     }
     let scope = scope_with_header(&auth, &tenant_header, None, None, None, None);
-    match engine.document_stats(&scope, &project).await {
+    let view = match &auth {
+        Some(Extension(ctx)) if ctx.role == Role::Reader => {
+            ecphoria_core::memory::acl::AclView::unrestricted_only()
+        }
+        _ => ecphoria_core::memory::acl::AclView::Bypass,
+    };
+    match engine.document_stats(&scope, &project, &view).await {
         Ok(st) => {
             let map = |v: Vec<(String, usize)>| {
                 v.into_iter()

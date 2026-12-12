@@ -281,6 +281,15 @@ impl EcphoriaEngine {
         &self.vector_boot
     }
 
+    /// Memory vector searches answered since start: `(exact scans, graph walks)`. A caller that
+    /// can see at most `memory.vector.exact_scan_below` vectors takes the exact path.
+    pub fn vector_search_counts(&self) -> (u64, u64) {
+        (
+            self.memory_index.exact_searches(),
+            self.memory_index.graph_searches(),
+        )
+    }
+
     /// Replace the in-memory index with a rebuild from the table (after a restore replaced it).
     pub(super) async fn rebuild_memory_index(&self) -> Result<ReconcileReport> {
         // The saved copy describes the table that was just replaced: a crash before the next save

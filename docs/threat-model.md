@@ -97,6 +97,9 @@ Ecphoria stores an AI agent's memory for one or many tenants:
   `writer` key can make any section visible to everyone (`null`) or to a group it controls, and can
   expire or overwrite sections. It cannot *read* restricted sections back (writers assert no
   principals), but it can change what others read. Keep writer keys with the loader only.
+- **Counts leak existence.** `GET /documents/stats` returns whole-tenant counts to `writer`,
+  `service` and `admin` keys (restricted documents, source and container names included); a `reader`
+  key sees only the counts of unrestricted documents.
 - **Admin and SQL bypass the audience filter** (see [security.md](security.md#per-document-permissions)):
   a key with either holds the whole tenant.
 - **Restart safety of derived indexes.** The saved vector index and the lexical index are advisory

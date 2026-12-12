@@ -1633,16 +1633,23 @@ impl MemoryStore {
 
     /// Counts over the active document sections of one project (`mem_type = 'chunk'`), for
     /// `GET /documents/stats`. A document is the part of a subject before the first `#`.
+    ///
+    /// Only the rows `view` permits are counted: a caller who may not see a restricted document
+    /// learns neither that it exists nor the name of a source or container that holds only
+    /// restricted documents. This is an aggregate scan, not a key lookup, so the ACL goes into
+    /// the SQL (the exclusion applied to `get_active_by_ids` is about point reads).
     pub async fn document_stats(
         &self,
         scope: &MemoryScope,
         project: &str,
+        view: &AclView,
     ) -> crate::Result<DocumentStats> {
         let (where_sql, mut params) = scope.where_clause();
         params.push(project.to_string());
         let base = format!(
             "FROM memories WHERE {where_sql} AND project = ? AND mem_type = 'chunk' \
-             AND state = 'active'"
+             AND state = 'active'{}",
+            view.sql_clause("acl_set")
         );
         let doc = "split_part(subject, '#', 1)";
         let db = self.read_conn();

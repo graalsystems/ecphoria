@@ -340,7 +340,10 @@ restart and rebuilt, in bounded transactions, after a crash or a profile change.
   (nothing outside the reader's principals is returned, measured: 0 leaks in the scale benchmark),
   but a very selective view can miss some of its best vectors: recall@10 against an exact search
   inside the visible set is 0.97 to 1.00 at 200k (f32), see the benchmark. Smaller scalar kinds
-  trade recall for memory (i8 is not recommended below that table's floor).
+  trade recall for memory (i8 is not recommended below that table's floor). When a reader can see at
+  most `memory.vector.exact_scan_below` vectors of a partition (5 000 by default; the bound comes
+  from the ACL sets it holds, or the containers it names), the arm does not walk the graph: it
+  ranks exactly those vectors, so below the threshold it is exact too.
 - **The default lexical profile's second stage reads English.** Under `multilingual` the FTS5
   candidates stem per language, but the in-process rescoring still tokenizes with the default rules,
   so a French inflection can be retrieved without being rescored as a match.

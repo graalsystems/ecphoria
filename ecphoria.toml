@@ -51,6 +51,7 @@ db_path = "./data/state.db"
 # save_interval_secs = 300       # periodic save when something changed (0 = on shutdown only)
 # save_after_writes = 50000
 # replay_margin_secs = 120       # rows this close to the save are re-read at boot
+# exact_scan_below = 5000        # a search that can see at most this many vectors ranks them exactly instead of walking the graph (0 = never)
 
 # Per-tenant rules over what may be written: attribution, and the shape of typed facts.
 # Both are off by default — see docs/facts.md.

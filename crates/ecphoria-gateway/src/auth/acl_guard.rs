@@ -56,6 +56,11 @@ const BYPASS_ALLOWED: &[(&str, usize, &str)] = &[
         "tenant provisioning: one boolean (does the tenant already hold a memory)",
     ),
     (
+        "rest/handlers/documents.rs",
+        1,
+        "GET /documents/stats for writer, service, admin (and no auth): counts only, the whole tenant by design; a reader gets the unrestricted-only view",
+    ),
+    (
         "mcp/transport.rs",
         1,
         "delete_memory (cluster): is the id this tenant's; the row is never returned",

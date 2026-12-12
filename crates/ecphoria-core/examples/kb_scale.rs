@@ -957,6 +957,7 @@ async fn phase_search(args: &Args, world: Arc<World>) {
             ..Default::default()
         };
         let before = ecphoria_core::memory::lexical::filtered_search_counters();
+        let exact_before = engine.vector_search_counts().0;
         let mut lat: Vec<f64> = Vec::new();
         let mut empty = 0usize;
         let mut hits_total = 0usize;
@@ -988,12 +989,13 @@ async fn phase_search(args: &Args, world: Arc<World>) {
             }
         }
         let after = ecphoria_core::memory::lexical::filtered_search_counters();
+        let exact_scans = engine.vector_search_counts().0 - exact_before;
         lat.sort_by(|a, b| a.total_cmp(b));
         let searches = (after.0 - before.0).max(1);
         kv(&format!(
             "latency reader={} profile={} queries={} p50_ms={:.1} p95_ms={:.1} p99_ms={:.1} \
              mean_hits={:.1} empty_answers={empty} lexical_searches={} lexical_rows_examined_per_search={:.0} \
-             lexical_ceiling_hits={}",
+             lexical_ceiling_hits={} exact_scans={exact_scans}",
             rd.name,
             args.profile.as_str(),
             lat.len(),
@@ -1037,6 +1039,7 @@ async fn phase_search(args: &Args, world: Arc<World>) {
         ));
         let mut per: Vec<(usize, usize)> = vec![(0, 0); readers.len()];
         let mut vlat: Vec<Vec<f64>> = vec![Vec::new(); readers.len()];
+        let mut exact_scans: Vec<u64> = vec![0; readers.len()];
         for (q, want) in rq.iter().zip(&truth) {
             let rd = &readers[q.reader];
             let view = engine.acl_view(TENANT, &rd.principals);
@@ -1045,12 +1048,14 @@ async fn phase_search(args: &Args, world: Arc<World>) {
                 containers: rd.containers.clone(),
                 ..Default::default()
             };
+            let exact_before = engine.vector_search_counts().0;
             let t = Instant::now();
             let got = engine
                 .memory_vector_search(&q.vector, &scope, k, &filter, &view)
                 .await
                 .expect("vector search");
             vlat[q.reader].push(t.elapsed().as_secs_f64() * 1000.0);
+            exact_scans[q.reader] += engine.vector_search_counts().0 - exact_before;
             let got: std::collections::HashSet<u64> = got
                 .iter()
                 .filter_map(|h| {
@@ -1067,13 +1072,14 @@ async fn phase_search(args: &Args, world: Arc<World>) {
         for (ri, rd) in readers.iter().enumerate() {
             vlat[ri].sort_by(|a, b| a.total_cmp(b));
             kv(&format!(
-                "recall reader={} scalar={} recall_at_10={:.3} queries={} vector_arm_p50_ms={:.1} vector_arm_p95_ms={:.1}",
+                "recall reader={} scalar={} recall_at_10={:.3} queries={} vector_arm_p50_ms={:.1} vector_arm_p95_ms={:.1} exact_scans={}",
                 rd.name,
                 args.scalar.as_str(),
                 per[ri].0 as f64 / per[ri].1.max(1) as f64,
                 vlat[ri].len(),
                 pct(&vlat[ri], 0.5),
                 pct(&vlat[ri], 0.95),
+                exact_scans[ri],
             ));
         }
     }

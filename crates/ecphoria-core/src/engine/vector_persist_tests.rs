@@ -851,3 +851,118 @@ async fn a_store_that_cannot_be_opened_stops_the_start_and_leaves_the_indexes_al
     // Nothing was reconciled against an empty table: the saved index is as it was.
     assert_eq!(std::fs::read(&header).unwrap(), before);
 }
+
+/// Start-up must fail when `file` is garbage, and must not touch the saved vector index.
+async fn garbage_store_stops_the_start(file: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    saved(dir.path()).await;
+    let header = vectors_dir(dir.path()).join("header.json");
+    let before = std::fs::read(&header).unwrap();
+
+    let path = dir.path().join(file);
+    let _ = std::fs::remove_file(dir.path().join(format!("{file}.wal")));
+    let _ = std::fs::remove_file(dir.path().join(format!("{file}-wal")));
+    let _ = std::fs::remove_file(dir.path().join(format!("{file}-shm")));
+    std::fs::write(&path, b"this is not a database").unwrap();
+
+    let started = EcphoriaEngine::new(cfg(dir.path())).await;
+    assert!(
+        started.is_err(),
+        "an unreadable {file} must not become an empty store in memory"
+    );
+    assert_eq!(std::fs::read(&header).unwrap(), before);
+}
+
+#[tokio::test]
+async fn an_episodic_store_that_cannot_be_opened_stops_the_start() {
+    garbage_store_stops_the_start("episodic.duckdb").await;
+}
+
+#[tokio::test]
+async fn a_state_store_that_cannot_be_opened_stops_the_start() {
+    garbage_store_stops_the_start("state.db").await;
+}
+
+#[cfg(feature = "agentic")]
+#[tokio::test]
+async fn a_run_store_that_cannot_be_opened_stops_the_start() {
+    garbage_store_stops_the_start("runtime.db").await;
+}
+
+#[tokio::test]
+async fn the_membership_lists_are_right_after_a_save_a_reload_and_a_reconcile() {
+    use crate::memory::acl::DocFacets;
+    use crate::memory::semantic::VectorFilter;
+
+    let tmp = tempfile::tempdir().unwrap();
+    // Saved: one open row and one restricted row.
+    let (open_id, secret) = saved(tmp.path()).await;
+    // After the save (never persisted: the process "crashes"): a restricted row in a container.
+    let late = {
+        let e = open(cfg(tmp.path())).await;
+        let input = MemoryInput::new(scope(), "quorum lease handoff late")
+            .with_subject("kb/late")
+            .with_acl(principals(&["group:hr"]))
+            .with_facets(DocFacets {
+                container: Some("ENG".into()),
+                ..Default::default()
+            });
+        e.memory_add(input).await.unwrap().memory.id
+    };
+
+    // The next start loads the saved graph (attributes are never in it) and reconciles it.
+    let e = open(cfg(tmp.path())).await;
+    assert!(matches!(e.vector_boot(), VectorBoot::Loaded(_)));
+    let index = &e.memory_index;
+    index.membership_consistent().unwrap();
+
+    let key = crate::memory::cognition::scope_partition_key(&scope());
+    let none = SearchFilter::default();
+    let bound = |held: &[&str], filter: &SearchFilter| {
+        let view = e.acl_view(T, &principals(held));
+        index.visible_bound(&key, &VectorFilter::new(&view, filter))
+    };
+    // Anonymous: only the open row. group:hr: all three.
+    assert_eq!(bound(&[], &none), Some(1));
+    assert_eq!(bound(&["group:hr"], &none), Some(3));
+    let eng = SearchFilter {
+        containers: vec!["ENG".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        index.visible_bound(&key, &VectorFilter::new(&AclView::Bypass, &eng)),
+        Some(1)
+    );
+    // An upper bound, not a count: min(1 unrestricted row, 1 row in ENG).
+    assert_eq!(bound(&[], &eng), Some(1));
+
+    // And the lists drive real searches (the exact path, under the default threshold).
+    let before = index.exact_searches();
+    assert_eq!(
+        vector_hits(&e, "quorum lease handoff", &[]).await,
+        HashSet::from([open_id])
+    );
+    assert_eq!(
+        vector_hits(&e, "quorum lease handoff", &["group:hr"]).await,
+        HashSet::from([open_id, secret, late])
+    );
+    assert_eq!(index.exact_searches(), before + 2);
+}
+
+#[tokio::test]
+async fn a_zero_threshold_from_the_config_keeps_the_engine_on_the_graph() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut c = cfg(tmp.path());
+    c.memory.vector.exact_scan_below = 0;
+    let e = open(c).await;
+    add(&e, "kb/open", "quorum lease handoff open", None).await;
+    add(
+        &e,
+        "kb/secret",
+        "quorum lease handoff secret",
+        Some(&["group:hr"]),
+    )
+    .await;
+    assert_eq!(vector_hits(&e, "quorum lease handoff", &[]).await.len(), 1);
+    assert_eq!(e.vector_search_counts(), (0, 1));
+}

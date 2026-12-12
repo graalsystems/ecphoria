@@ -396,7 +396,11 @@ paths:
       description: >
         Chunks on the heading hierarchy server-side (the removal sweep must compare against what is
         already stored, so a client cannot do it correctly). Re-posting the same path supersedes the
-        sections whose text changed, confirms the rest, and expires any that vanished.
+        sections whose text changed, confirms the rest, and expires any that vanished. Writer or
+        admin only. A one-item `POST /documents/batch`: planned read-only, then written locally or,
+        in a cluster, as Raft entries, so followers receive the rows. `project` is optional here
+        (sections are stored without one); as in the batch route the request states the audience in
+        full, so no ACL means unrestricted.
       requestBody:
         required: true
         content:
@@ -608,7 +612,10 @@ paths:
   /api/v1/documents/stats:
     get:
       summary: Document counts by source and container
-      description: Reader, service, writer or admin. Counts only; not filtered by audience.
+      description: >
+        Reader, service, writer or admin. Counts only. Writer, service and admin count every
+        document; a reader (which asserts no principals) counts only the unrestricted ones, so
+        `restricted` is 0 and a source or container holding only restricted documents is absent.
       parameters:
         - { name: project, in: query, required: true, schema: { type: string } }
       responses:

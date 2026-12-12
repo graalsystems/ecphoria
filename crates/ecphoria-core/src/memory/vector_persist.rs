@@ -424,6 +424,8 @@ impl ScopedVectorIndex {
                 entries,
                 uuid_to_key,
                 attrs: DashMap::new(),
+                members: Mutex::new(Default::default()),
+                tuning: loaded.tuning_handle(),
                 next_key: AtomicU64::new(p.next_key.max(max_key + 1)),
                 dimension,
                 scalar,

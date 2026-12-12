@@ -344,6 +344,7 @@ saved: boot re-derives them from the rows, so they cannot drift from the table.
 | `memory.vector.save_interval_secs` | `ECPHORIA_MEMORY__VECTOR__SAVE_INTERVAL_SECS` | `300` | Periodic save when something changed (0 = on shutdown only) |
 | `memory.vector.save_after_writes` | `ECPHORIA_MEMORY__VECTOR__SAVE_AFTER_WRITES` | `50000` | Also save after this many index writes |
 | `memory.vector.replay_margin_secs` | `ECPHORIA_MEMORY__VECTOR__REPLAY_MARGIN_SECS` | `120` | Rows written this close to the save's watermark are re-read at boot (clock skew and in-flight writes) |
+| `memory.vector.exact_scan_below` | `ECPHORIA_MEMORY__VECTOR__EXACT_SCAN_BELOW` | `5000` | A filtered vector search whose visible set is bounded by at most this many entries (the ACL sets the caller holds, or the containers it names) reads those vectors back and ranks them exactly instead of walking the graph. `0` = never. Counted in `ecphoria_vector_filtered_searches_total{path="exact"\|"graph"}` |
 
 What happens at boot, in order: the header is checked (kind, format version, dimension, scalar,
 metric, connectivity, file sizes, the graph's own metadata, no duplicate ids); **any** refusal is a
@@ -360,7 +361,11 @@ matches; a crash, a profile change or any divergence rebuilds it, 5 000 rows per
 **One process per data directory.** The cognition database is opened by one process at a time. A
 second process on the same directory, an unreadable file or a failed migration **stops the start**
 with the reason in the log. Earlier versions fell back to an empty store in memory and went on: the
-node answered as if the base were empty and emptied its on-disk indexes against it.
+node answered as if the base were empty and emptied its on-disk indexes against it. The same holds
+for every other store: the episodic (`episodic.duckdb`), state (`state.db`) and run (`runs.db`)
+databases each refuse to start rather than serve an empty copy, with the path in an `error` log. Only
+the two rebuildable indexes (the event vector index and the lexical index) fall back to an empty one;
+that is logged at `error` and counted in `ecphoria_index_open_failures_total{index}`.
 
 **During a bulk load.** A save writes the whole index of a scope and holds that scope's lock while
 it does, so searches and writes on that scope wait for it. With the default

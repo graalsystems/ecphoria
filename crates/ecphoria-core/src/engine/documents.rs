@@ -245,7 +245,9 @@ fn body_of(m: &Memory) -> &str {
 }
 
 fn is_section(m: &Memory, project: &str) -> bool {
-    m.mem_type == "chunk" && m.project.as_deref() == Some(project)
+    // An empty `project` is "no project" (the legacy single-document route): it matches the
+    // project-less sections, never the ones of a named project.
+    m.mem_type == "chunk" && m.project.as_deref().unwrap_or("") == project
 }
 
 /// Why a document path is not acceptable, if it is not.
@@ -327,6 +329,9 @@ impl EcphoriaEngine {
     /// metadata moved be rewritten **in place** — same row id, no new version, vector untouched.
     /// A reload of an unchanged document yields no rows at all. Only sections whose text is new
     /// are embedded.
+    ///
+    /// An empty `project` means "no project": sections are stored without one (the legacy
+    /// single-document route sends none; the batch route always names one).
     ///
     /// A document that is invalid is reported in `errors` and costs the others nothing. A path
     /// that occurs twice in one batch (compared as the store compares it: case-folded) is an error
@@ -518,7 +523,7 @@ impl EcphoriaEngine {
                     metadata: serde_json::Value::Object(meta),
                     mem_type: Some("chunk".into()),
                     valid_from,
-                    project: Some(project.to_string()),
+                    project: (!project.is_empty()).then(|| project.to_string()),
                     acl: acl.clone(),
                     facets: facets.clone(),
                 });
@@ -971,13 +976,14 @@ impl EcphoriaEngine {
 
     // ── Stats ────────────────────────────────────────────────────────────────
 
-    /// Counts over the active documents of `project` (see [`DocumentStats`]).
+    /// Counts over the active documents of `project` that `view` may see (see [`DocumentStats`]).
     pub async fn document_stats(
         &self,
         scope: &MemoryScope,
         project: &str,
+        view: &AclView,
     ) -> Result<DocumentStats> {
-        self.memory_store.document_stats(scope, project).await
+        self.memory_store.document_stats(scope, project, view).await
     }
 }
 

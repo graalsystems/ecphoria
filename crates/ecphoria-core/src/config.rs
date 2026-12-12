@@ -140,6 +140,8 @@ impl VectorScalar {
 /// save_interval_secs = 300  # periodic save when anything changed (0 = only on shutdown)
 /// save_after_writes = 50000 # ... or as soon as this many writes accumulated (0 = never by count)
 /// replay_margin_secs = 120  # rows written this close before a save are re-read at boot
+/// exact_scan_below = 5000   # a filtered search that can see at most this many vectors ranks them
+///                           # exactly instead of walking the graph (0 = never)
 /// ```
 ///
 /// A saved index is **advisory**: DuckDB stays the source of truth, and boot reconciles the
@@ -157,6 +159,11 @@ pub struct VectorConfig {
     /// than the watermark and still missing from (or stale in) the saved graph. Must exceed the
     /// longest plan-to-commit delay (an embedding call is the slow part).
     pub replay_margin_secs: u64,
+    /// A filtered vector search whose visible set is bounded by at most this many entries (the ACL
+    /// sets the caller holds, or the containers it names) reads those vectors back and ranks them
+    /// exactly. The filtered graph walk is slowest when the caller sees a tiny share of a
+    /// partition, and an exact scan of a few thousand vectors is cheaper there. 0 disables it.
+    pub exact_scan_below: usize,
 }
 
 impl Default for VectorConfig {
@@ -168,6 +175,7 @@ impl Default for VectorConfig {
             save_interval_secs: 300,
             save_after_writes: 50_000,
             replay_margin_secs: 120,
+            exact_scan_below: crate::memory::semantic::DEFAULT_EXACT_SCAN_BELOW,
         }
     }
 }

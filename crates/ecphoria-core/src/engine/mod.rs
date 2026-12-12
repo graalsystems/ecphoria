@@ -243,11 +243,15 @@ impl EcphoriaEngine {
         // Initialize episodic store (file-backed or in-memory DuckDB)
         let episodic_path = Path::new(&config.memory.episodic.db_path);
         let episodic = Arc::new(
-            EpisodicStore::open(episodic_path, config.memory.episodic.read_pool_size)
-                .unwrap_or_else(|e| {
-                    tracing::warn!(error = %e, "falling back to in-memory episodic store");
-                    EpisodicStore::new()
-                }),
+            EpisodicStore::open(episodic_path, config.memory.episodic.read_pool_size).map_err(
+                |e| {
+                    tracing::error!(
+                        error = %e, path = %episodic_path.display(),
+                        "the episodic store cannot be opened; refusing to start on an empty one"
+                    );
+                    e
+                },
+            )?,
         );
         if config.memory.episodic.db_path != ":memory:" {
             tracing::info!(path = %config.memory.episodic.db_path, "episodic store: file-backed");
@@ -264,7 +268,19 @@ impl EcphoriaEngine {
                 && !index_dir.is_empty()
                 && index_dir != ":memory:"
             {
-                SemanticStore::load(std::path::Path::new(index_dir)).ok()
+                match SemanticStore::load(std::path::Path::new(index_dir)) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        // Rebuildable: events re-embed on demand, so carry on with an empty index.
+                        tracing::error!(
+                            error = %e, path = %index_dir,
+                            "the event vector index cannot be reloaded; starting with an empty one"
+                        );
+                        metrics::counter!("ecphoria_index_open_failures_total", "index" => "event_vector")
+                            .increment(1);
+                        None
+                    }
+                }
             } else {
                 None
             };
@@ -280,10 +296,13 @@ impl EcphoriaEngine {
 
         // Initialize state store
         let state_path = Path::new(&config.memory.state.db_path);
-        let state = Arc::new(StateStore::open(state_path).unwrap_or_else(|_| {
-            tracing::warn!("falling back to in-memory state store");
-            StateStore::new()
-        }));
+        let state = Arc::new(StateStore::open(state_path).map_err(|e| {
+            tracing::error!(
+                error = %e, path = %state_path.display(),
+                "the state store cannot be opened; refusing to start on an empty one"
+            );
+            e
+        })?);
 
         // Initialize memory-cognition store (bi-temporal facts) + its dedicated vector index
         let memory_path = Path::new(&config.memory.cognition.db_path);
@@ -308,6 +327,7 @@ impl EcphoriaEngine {
         // embeddings otherwise (no provider call), then reconcile it with the table either way.
         let (memory_index, vector_boot) =
             vector_boot::boot_memory_index(&config, &memory_store).await;
+        memory_index.set_exact_scan_below(config.memory.vector.exact_scan_below);
         let vector_replaced_seen = std::sync::atomic::AtomicU64::new(memory_index.replaced());
         let vector_saved_mutations = std::sync::atomic::AtomicU64::new(match &vector_boot {
             // Loaded and nothing to patch: the file already describes this index.
@@ -324,7 +344,13 @@ impl EcphoriaEngine {
                 &config.memory.lexical,
             )
             .unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "falling back to in-memory lexical index");
+                tracing::error!(
+                    error = %e,
+                    path = %Self::lexical_index_path(&config.memory.cognition.db_path).display(),
+                    "the lexical index cannot be opened; falling back to an in-memory one"
+                );
+                metrics::counter!("ecphoria_index_open_failures_total", "index" => "lexical")
+                    .increment(1);
                 LexicalIndex::open_with(Path::new(":memory:"), &config.memory.lexical)
                     .expect("in-memory lexical index")
             }),
@@ -577,10 +603,13 @@ impl EcphoriaEngine {
         // Ecphoria opens no runtime database at all, rather than opening one nothing writes to.
         #[cfg(feature = "agentic")]
         let runs = Arc::new(
-            RunStore::open(Path::new(&config.runtime.db_path)).unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "falling back to in-memory run store");
-                RunStore::new()
-            }),
+            RunStore::open(Path::new(&config.runtime.db_path)).map_err(|e| {
+                tracing::error!(
+                    error = %e, path = %config.runtime.db_path,
+                    "the run store cannot be opened; refusing to start on an empty one"
+                );
+                e
+            })?,
         );
 
         // Initialize ingest pipeline (keep a reference to embedding for embed-and-search)

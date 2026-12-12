@@ -3,8 +3,9 @@
 use dashmap::DashMap;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -199,6 +200,155 @@ pub(super) fn scalar_kind(scalar: VectorScalar) -> usearch::ffi::ScalarKind {
     }
 }
 
+/// Default of `memory.vector.exact_scan_below`.
+pub const DEFAULT_EXACT_SCAN_BELOW: usize = 5_000;
+
+/// Settings and counters shared by a [`ScopedVectorIndex`] and every partition it creates.
+#[derive(Debug)]
+pub(super) struct SearchTuning {
+    /// A filtered search whose visible set is bounded by at most this many entries is answered by
+    /// an exact scan of those entries instead of the filtered graph walk. 0 disables it.
+    pub(super) exact_scan_below: AtomicUsize,
+    /// Filtered searches answered by the exact scan.
+    pub(super) exact_searches: AtomicU64,
+    /// Searches answered by the HNSW graph (filtered or not).
+    pub(super) graph_searches: AtomicU64,
+}
+
+impl Default for SearchTuning {
+    fn default() -> Self {
+        Self {
+            exact_scan_below: AtomicUsize::new(DEFAULT_EXACT_SCAN_BELOW),
+            exact_searches: AtomicU64::new(0),
+            graph_searches: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Keys of a partition grouped by the attributes that bound what a reader can see: the ACL set
+/// (`None` = unrestricted) and the container. Maintained next to `attrs` (never saved: boot
+/// re-derives the attributes from the rows, and every attribute write goes through
+/// [`SemanticStore::put_attrs`]), so the size of a few lists is a cheap upper bound of the entries
+/// a [`VectorFilter`] can accept.
+///
+/// An entry with no container is in no container list: no search could use that slot (a container
+/// constraint on an absent facet fails), and for a corpus without containers it would hold every key.
+#[derive(Debug, Default)]
+pub(super) struct Membership {
+    by_acl: HashMap<Option<i64>, HashSet<u64>>,
+    by_container: HashMap<Arc<str>, HashSet<u64>>,
+}
+
+impl Membership {
+    fn add(&mut self, key: u64, acl: Option<i64>, container: Option<&Arc<str>>) {
+        self.by_acl.entry(acl).or_default().insert(key);
+        if let Some(c) = container {
+            self.by_container.entry(c.clone()).or_default().insert(key);
+        }
+    }
+
+    fn remove(&mut self, key: u64, acl: Option<i64>, container: Option<&Arc<str>>) {
+        if let Some(set) = self.by_acl.get_mut(&acl) {
+            set.remove(&key);
+            if set.is_empty() {
+                self.by_acl.remove(&acl);
+            }
+        }
+        if let Some(c) = container {
+            if let Some(set) = self.by_container.get_mut(&**c) {
+                set.remove(&key);
+                if set.is_empty() {
+                    self.by_container.remove(&**c);
+                }
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.by_acl.clear();
+        self.by_container.clear();
+    }
+
+    fn acl_bound(&self, view: &AclView) -> Option<usize> {
+        match view {
+            AclView::Bypass => None,
+            AclView::Allowed(sets) => Some(
+                self.by_acl.get(&None).map_or(0, HashSet::len)
+                    + sets
+                        .iter()
+                        .map(|s| self.by_acl.get(&Some(*s)).map_or(0, HashSet::len))
+                        .sum::<usize>(),
+            ),
+        }
+    }
+
+    fn container_bound(&self, containers: &[String]) -> Option<usize> {
+        if containers.is_empty() {
+            return None;
+        }
+        Some(
+            containers
+                .iter()
+                .map(|c| self.by_container.get(c.as_str()).map_or(0, HashSet::len))
+                .sum(),
+        )
+    }
+
+    /// Upper bound of the entries `vf` can accept (`None`: no applicable list, no bound).
+    fn bound(&self, vf: &VectorFilter<'_>) -> Option<usize> {
+        match (
+            self.acl_bound(vf.view),
+            self.container_bound(&vf.filter.containers),
+        ) {
+            (Some(a), Some(c)) => Some(a.min(c)),
+            (a, c) => a.or(c),
+        }
+    }
+
+    /// The keys of the smaller applicable list(s): a superset of what `vf` accepts.
+    fn candidates(&self, vf: &VectorFilter<'_>) -> Vec<u64> {
+        let from_acl = |sets: &HashSet<i64>| {
+            let mut keys: Vec<u64> = self
+                .by_acl
+                .get(&None)
+                .map(|s| s.iter().copied().collect())
+                .unwrap_or_default();
+            for id in sets {
+                if let Some(s) = self.by_acl.get(&Some(*id)) {
+                    keys.extend(s.iter().copied());
+                }
+            }
+            keys
+        };
+        let from_containers = |containers: &[String]| {
+            let mut keys = Vec::new();
+            for c in containers {
+                if let Some(s) = self.by_container.get(c.as_str()) {
+                    keys.extend(s.iter().copied());
+                }
+            }
+            keys
+        };
+        let acl = match vf.view {
+            AclView::Allowed(sets) => Some(sets),
+            AclView::Bypass => None,
+        };
+        let by_container = self.container_bound(&vf.filter.containers);
+        match (acl, by_container) {
+            (Some(sets), Some(c)) => {
+                if self.acl_bound(vf.view).unwrap_or(usize::MAX) <= c {
+                    from_acl(sets)
+                } else {
+                    from_containers(&vf.filter.containers)
+                }
+            }
+            (Some(sets), None) => from_acl(sets),
+            (None, Some(_)) => from_containers(&vf.filter.containers),
+            (None, None) => Vec::new(),
+        }
+    }
+}
+
 /// Vector storage backed by USearch HNSW index.
 pub struct SemanticStore {
     pub(super) index: Mutex<usearch::Index>,
@@ -210,6 +360,11 @@ pub struct SemanticStore {
     /// Written **before** the vector is added to the HNSW graph, so a concurrent search can never
     /// reach a key whose attributes are not yet known (it would otherwise read as unrestricted).
     pub(super) attrs: DashMap<u64, EntryAttrs>,
+    /// Keys by ACL set and by container, kept in step with `attrs` (see [`Membership`]). Lock
+    /// order: never take `index` while holding it.
+    pub(super) members: Mutex<Membership>,
+    /// Exact-scan threshold and path counters (shared with the owning [`ScopedVectorIndex`]).
+    pub(super) tuning: Arc<SearchTuning>,
     /// Auto-incrementing key counter
     pub(super) next_key: AtomicU64,
     pub(super) dimension: usize,
@@ -233,6 +388,14 @@ impl SemanticStore {
 
     /// Create a store with the given dimension and stored scalar kind.
     pub fn with_options(dimension: usize, scalar: VectorScalar) -> crate::Result<Self> {
+        Self::with_tuning(dimension, scalar, Arc::default())
+    }
+
+    pub(super) fn with_tuning(
+        dimension: usize,
+        scalar: VectorScalar,
+        tuning: Arc<SearchTuning>,
+    ) -> crate::Result<Self> {
         let options = index_options(dimension, scalar);
 
         let index = usearch::Index::new(&options)
@@ -247,10 +410,30 @@ impl SemanticStore {
             entries: DashMap::new(),
             uuid_to_key: DashMap::new(),
             attrs: DashMap::new(),
+            members: Mutex::new(Membership::default()),
+            tuning,
             next_key: AtomicU64::new(1),
             dimension,
             scalar,
         })
+    }
+
+    /// Record the attributes of `key` and move it between the membership lists accordingly.
+    fn put_attrs(&self, key: u64, attrs: EntryAttrs) {
+        let (acl, container) = (attrs.acl_set, attrs.container.clone());
+        let mut members = self.members.lock();
+        if let Some(old) = self.attrs.insert(key, attrs) {
+            members.remove(key, old.acl_set, old.container.as_ref());
+        }
+        members.add(key, acl, container.as_ref());
+    }
+
+    /// Forget the attributes of `key` and drop it from the membership lists.
+    fn drop_attrs(&self, key: u64) {
+        let mut members = self.members.lock();
+        if let Some((_, old)) = self.attrs.remove(&key) {
+            members.remove(key, old.acl_set, old.container.as_ref());
+        }
     }
 
     /// The scalar kind vectors are stored as.
@@ -354,7 +537,7 @@ impl SemanticStore {
             let index = self.index.lock();
             let _ = index.remove(old_key);
             self.entries.remove(&old_key);
-            self.attrs.remove(&old_key);
+            self.drop_attrs(old_key);
         }
 
         // Assign new key
@@ -362,7 +545,7 @@ impl SemanticStore {
 
         // Attributes and metadata first: once the vector is in the graph a concurrent filtered
         // search may reach this key, and a missing attribute row must not read as "unrestricted".
-        self.attrs.insert(key, attrs);
+        self.put_attrs(key, attrs);
         self.entries.insert(
             key,
             EntryMetadata {
@@ -395,7 +578,7 @@ impl SemanticStore {
                 })
         };
         if let Err(e) = added {
-            self.attrs.remove(&key);
+            self.drop_attrs(key);
             self.entries.remove(&key);
             return Err(e);
         }
@@ -408,7 +591,7 @@ impl SemanticStore {
     pub fn set_attrs(&self, id: Uuid, attrs: EntryAttrs) -> bool {
         match self.uuid_to_key.get(&id) {
             Some(k) => {
-                self.attrs.insert(*k.value(), attrs);
+                self.put_attrs(*k.value(), attrs);
                 true
             }
             None => false,
@@ -458,6 +641,11 @@ impl SemanticStore {
     /// visits and only accepted ones count toward `k`, so `k` permitted neighbours come back even
     /// when 1 % of the index is permitted — a post-filter over a fixed top-k loses them.
     /// A key whose attributes are unknown is rejected (fail closed).
+    ///
+    /// When the filter bounds the visible entries by at most `exact_scan_below` (the ACL sets the
+    /// caller holds, or the containers it names, see [`Membership`]), those few vectors are read
+    /// back and ranked exactly instead: the filtered graph walk is slowest precisely when almost
+    /// nothing is visible. Scores are the same cosine similarity (`1 - distance`) either way.
     pub async fn search_with_filter(
         &self,
         vector: &[f32],
@@ -465,6 +653,7 @@ impl SemanticStore {
         vf: &VectorFilter<'_>,
     ) -> crate::Result<Vec<SearchResult>> {
         if vf.is_trivial() {
+            self.count_path("graph");
             return self.search(vector, k).await;
         }
         if k == 0 || self.entries.is_empty() {
@@ -477,6 +666,21 @@ impl SemanticStore {
                 vector.len()
             )));
         }
+        let threshold = self.tuning.exact_scan_below.load(Ordering::Relaxed);
+        if threshold > 0 {
+            let planned = {
+                let members = self.members.lock();
+                members
+                    .bound(vf)
+                    .filter(|b| *b <= threshold)
+                    .map(|_| members.candidates(vf))
+            };
+            if let Some(candidates) = planned {
+                self.count_path("exact");
+                return Ok(self.exact_scan(vector, k, vf, candidates));
+            }
+        }
+        self.count_path("graph");
         let matches = {
             let index = self.index.lock();
             index
@@ -495,6 +699,62 @@ impl SemanticStore {
             }
         }
         Ok(results)
+    }
+
+    fn count_path(&self, path: &'static str) {
+        let counter = if path == "exact" {
+            &self.tuning.exact_searches
+        } else {
+            &self.tuning.graph_searches
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        metrics::counter!("ecphoria_vector_filtered_searches_total", "path" => path).increment(1);
+    }
+
+    /// Rank `candidates` (keys of the smaller membership list) exactly: keep those the filter
+    /// accepts (no attribute row = not visible, as in the graph walk), read each stored vector
+    /// back, score by cosine similarity and return the best `k`. The index lock is taken once.
+    fn exact_scan(
+        &self,
+        vector: &[f32],
+        k: usize,
+        vf: &VectorFilter<'_>,
+        candidates: Vec<u64>,
+    ) -> Vec<SearchResult> {
+        let qn = vector.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let mut buf = vec![0.0_f32; self.dimension];
+        let mut scored: Vec<(u64, f32)> = Vec::with_capacity(candidates.len());
+        {
+            let index = self.index.lock();
+            for key in candidates {
+                if !self.attrs.get(&key).is_some_and(|a| vf.matches(a.value())) {
+                    continue;
+                }
+                // Not in the graph (yet, or any more): nothing to rank.
+                if !matches!(index.get(key, &mut buf), Ok(n) if n > 0) {
+                    continue;
+                }
+                let dot: f32 = buf.iter().zip(vector).map(|(a, b)| a * b).sum();
+                let vn = buf.iter().map(|x| x * x).sum::<f32>().sqrt();
+                let sim = if qn == 0.0 || vn == 0.0 {
+                    0.0
+                } else {
+                    dot / (qn * vn)
+                };
+                scored.push((key, sim));
+            }
+        }
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        scored.truncate(k);
+        scored
+            .into_iter()
+            .filter_map(|(key, score)| {
+                self.entries.get(&key).map(|e| SearchResult {
+                    entry: e.value().clone(),
+                    score,
+                })
+            })
+            .collect()
     }
 
     /// Search with metadata filters (post-filter approach).
@@ -557,7 +817,7 @@ impl SemanticStore {
             let index = self.index.lock();
             let _ = index.remove(key);
             self.entries.remove(&key);
-            self.attrs.remove(&key);
+            self.drop_attrs(key);
         }
         Ok(())
     }
@@ -652,6 +912,8 @@ impl SemanticStore {
             entries,
             uuid_to_key,
             attrs: DashMap::new(),
+            members: Mutex::new(Membership::default()),
+            tuning: Arc::default(),
             next_key: AtomicU64::new(meta.next_key),
             dimension: meta.dimension,
             scalar: VectorScalar::F32,
@@ -690,7 +952,11 @@ impl SemanticStore {
             self.entries.insert(k, v);
         }
         self.uuid_to_key.clear();
-        self.attrs.clear();
+        {
+            let mut members = self.members.lock();
+            self.attrs.clear();
+            members.clear();
+        }
         for (k, v) in meta.uuid_to_key {
             self.uuid_to_key.insert(k, v);
         }
@@ -813,6 +1079,8 @@ pub struct ScopedVectorIndex {
     /// holds the old vector and nothing in the rows says so (a re-embedding leaves `updated_at`
     /// alone), so the engine invalidates the saved file when this moves.
     replaced: AtomicU64,
+    /// Exact-scan threshold and search-path counters, shared with every partition.
+    tuning: Arc<SearchTuning>,
 }
 
 impl std::fmt::Debug for ScopedVectorIndex {
@@ -842,7 +1110,52 @@ impl ScopedVectorIndex {
             interner: Interner::default(),
             mutations: AtomicU64::new(0),
             replaced: AtomicU64::new(0),
+            tuning: Arc::default(),
         }
+    }
+
+    /// Set `memory.vector.exact_scan_below` (0 = never scan exactly). Applies to every partition,
+    /// existing and future.
+    pub fn set_exact_scan_below(&self, n: usize) {
+        self.tuning.exact_scan_below.store(n, Ordering::Relaxed);
+    }
+
+    pub(super) fn tuning_handle(&self) -> Arc<SearchTuning> {
+        self.tuning.clone()
+    }
+
+    /// Filtered searches answered by an exact scan of the few entries the caller can see.
+    pub fn exact_searches(&self) -> u64 {
+        self.tuning.exact_searches.load(Ordering::Relaxed)
+    }
+
+    /// Searches answered by walking the HNSW graph.
+    pub fn graph_searches(&self) -> u64 {
+        self.tuning.graph_searches.load(Ordering::Relaxed)
+    }
+
+    /// Upper bound of the entries of partition `key` that `vf` can accept, from the membership
+    /// lists (`None`: no list applies, e.g. a bypass view without a container constraint).
+    pub fn visible_bound(&self, key: &str, vf: &VectorFilter<'_>) -> Option<usize> {
+        let store = self.partitions.get(key).map(|p| p.clone())?;
+        let members = store.members.lock();
+        members.bound(vf)
+    }
+
+    /// Check that every partition's membership lists are exactly what its attribute rows imply.
+    pub fn membership_consistent(&self) -> Result<(), String> {
+        for p in self.partitions.iter() {
+            let store = p.value();
+            let mut want = Membership::default();
+            for a in store.attrs.iter() {
+                want.add(*a.key(), a.value().acl_set, a.value().container.as_ref());
+            }
+            let have = store.members.lock();
+            if have.by_acl != want.by_acl || have.by_container != want.by_container {
+                return Err(format!("partition {:?}: membership lists differ", p.key()));
+            }
+        }
+        Ok(())
     }
 
     /// How many times an indexed id has had its vector replaced by a different one.
@@ -875,8 +1188,14 @@ impl ScopedVectorIndex {
             .entry(Arc::from(key))
             .or_insert_with(|| {
                 Arc::new(
-                    SemanticStore::with_options(self.dimension, self.scalar)
-                        .or_else(|_| SemanticStore::with_options(self.dimension, VectorScalar::F32))
+                    SemanticStore::with_tuning(self.dimension, self.scalar, self.tuning.clone())
+                        .or_else(|_| {
+                            SemanticStore::with_tuning(
+                                self.dimension,
+                                VectorScalar::F32,
+                                self.tuning.clone(),
+                            )
+                        })
                         .unwrap_or_else(|_| SemanticStore::new()),
                 )
             })
@@ -1321,6 +1640,8 @@ mod tests {
         const K: usize = 10;
         let vectors = lcg_vectors(N, DIM, 42);
         let idx = ScopedVectorIndex::with_dimension(DIM);
+        // This test is about the filtered graph walk; the exact scan has its own tests.
+        idx.set_exact_scan_below(0);
         let mut permitted: Vec<(usize, Uuid)> = Vec::new();
         for (i, v) in vectors.iter().enumerate() {
             let entry = make_entry(&format!("doc-{i}"), v.clone());
@@ -1503,5 +1824,329 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    // ── Exact scan below `exact_scan_below` ─────────────────────────────────────────────────
+
+    fn attrs_of(acl_set: Option<i64>, container: Option<&str>) -> EntryAttrs {
+        EntryAttrs {
+            acl_set,
+            container: container.map(Arc::from),
+            ..Default::default()
+        }
+    }
+
+    /// 300 entries in partition "p": ACL set cycling over {none, 1, 2, 3}, container over
+    /// {A, B, none}. Returns the entries with the attributes they were written with.
+    async fn exact_fixture(idx: &ScopedVectorIndex) -> Vec<(SemanticEntry, EntryAttrs)> {
+        let vectors = lcg_vectors(300, 4, 7);
+        let mut out = Vec::new();
+        for (i, v) in vectors.into_iter().enumerate() {
+            let acl = [None, Some(1), Some(2), Some(3)][i % 4];
+            let container = [Some("A"), Some("B"), None][i % 3];
+            let entry = make_entry(&format!("e{i}"), v);
+            let attrs = attrs_of(acl, container);
+            idx.upsert_with_attrs("p", &entry, attrs.clone())
+                .await
+                .unwrap();
+            out.push((entry, attrs));
+        }
+        out
+    }
+
+    fn brute_force(
+        data: &[(SemanticEntry, EntryAttrs)],
+        q: &[f32],
+        k: usize,
+        vf: &VectorFilter<'_>,
+    ) -> Vec<(Uuid, f32)> {
+        let mut v: Vec<(Uuid, f32)> = data
+            .iter()
+            .filter(|(_, a)| vf.matches(a))
+            .map(|(e, _)| (e.id, cosine(&e.embedding, q)))
+            .collect();
+        v.sort_by(|a, b| b.1.total_cmp(&a.1));
+        v.truncate(k);
+        v
+    }
+
+    #[tokio::test]
+    async fn the_exact_path_returns_the_brute_force_top_k_of_the_visible_set() {
+        let idx = ScopedVectorIndex::with_dimension(4);
+        let data = exact_fixture(&idx).await;
+        let q = [0.3_f32, -0.2, 0.9, 0.1];
+
+        // An ACL view: unrestricted + sets 1 and 2 (225 of 300 entries, under the default 5000).
+        let view = AclView::Allowed([1_i64, 2].into_iter().collect());
+        let none = SearchFilter::default();
+        let vf = VectorFilter::new(&view, &none);
+        let got = idx.search_with_filter("p", &q, 10, &vf).await.unwrap();
+        let want = brute_force(&data, &q, 10, &vf);
+        assert_eq!(idx.exact_searches(), 1);
+        assert_eq!(idx.graph_searches(), 0);
+        assert_eq!(got.len(), 10);
+        for (g, (id, score)) in got.iter().zip(&want) {
+            assert_eq!(g.entry.id, *id);
+            assert!((g.score - score).abs() < 1e-5, "{} vs {score}", g.score);
+        }
+
+        // A bypass view narrowed by containers is bounded by the container lists.
+        let filter = SearchFilter {
+            containers: vec!["B".into()],
+            ..Default::default()
+        };
+        let vf = VectorFilter::new(&AclView::Bypass, &filter);
+        let got = idx.search_with_filter("p", &q, 7, &vf).await.unwrap();
+        let want = brute_force(&data, &q, 7, &vf);
+        assert_eq!(idx.exact_searches(), 2);
+        assert_eq!(
+            got.iter().map(|r| r.entry.id).collect::<Vec<_>>(),
+            want.iter().map(|w| w.0).collect::<Vec<_>>()
+        );
+
+        // Both bounds apply: the result honours the ACL and the container.
+        let view = AclView::unrestricted_only();
+        let vf = VectorFilter::new(&view, &filter);
+        let got = idx.search_with_filter("p", &q, 50, &vf).await.unwrap();
+        let want = brute_force(&data, &q, 50, &vf);
+        assert_eq!(got.len(), want.len());
+        assert!(got.iter().zip(&want).all(|(g, w)| g.entry.id == w.0));
+        // Fewer visible entries than k: all of them, nothing else.
+        let view = AclView::Allowed(HashSet::new());
+        let vf = VectorFilter::new(&view, &none);
+        let some = idx.search_with_filter("p", &q, 1000, &vf).await.unwrap();
+        assert_eq!(some.len(), 75);
+    }
+
+    #[tokio::test]
+    async fn the_exact_path_agrees_with_the_graph_path() {
+        let idx = ScopedVectorIndex::with_dimension(4);
+        let _ = exact_fixture(&idx).await;
+        let q = [0.9_f32, 0.1, -0.4, 0.2];
+        let view = AclView::Allowed([3_i64].into_iter().collect());
+        let none = SearchFilter::default();
+        let vf = VectorFilter::new(&view, &none);
+        let exact = idx.search_with_filter("p", &q, 5, &vf).await.unwrap();
+        idx.set_exact_scan_below(0);
+        let graph = idx.search_with_filter("p", &q, 5, &vf).await.unwrap();
+        assert_eq!((idx.exact_searches(), idx.graph_searches()), (1, 1));
+        // Same score convention (similarity, higher is better) and same neighbours.
+        for (e, g) in exact.iter().zip(&graph) {
+            assert_eq!(e.entry.id, g.entry.id);
+            assert!((e.score - g.score).abs() < 1e-4);
+        }
+        assert!(exact[0].score >= exact[1].score);
+    }
+
+    #[tokio::test]
+    async fn an_entry_whose_attributes_are_missing_is_never_returned_by_the_exact_path() {
+        let idx = ScopedVectorIndex::with_dimension(4);
+        let e = make_entry("lost", vec![1.0, 0.0, 0.0, 0.0]);
+        let kept = make_entry("kept", vec![0.9, 0.1, 0.0, 0.0]);
+        for x in [&e, &kept] {
+            idx.upsert_with_attrs("p", x, EntryAttrs::default())
+                .await
+                .unwrap();
+        }
+        // The attribute row disappears while the key is still in the membership list.
+        let store = idx.partitions.get("p").unwrap().clone();
+        let key = *store.uuid_to_key.get(&e.id).unwrap();
+        store.attrs.remove(&key);
+
+        let view = AclView::unrestricted_only();
+        let none = SearchFilter::default();
+        let vf = VectorFilter::new(&view, &none);
+        let got = idx
+            .search_with_filter("p", &[1.0, 0.0, 0.0, 0.0], 5, &vf)
+            .await
+            .unwrap();
+        assert_eq!(idx.exact_searches(), 1);
+        assert_eq!(
+            got.iter().map(|r| r.entry.id).collect::<Vec<_>>(),
+            vec![kept.id]
+        );
+    }
+
+    #[tokio::test]
+    async fn changing_an_acl_moves_the_entry_between_lists() {
+        let idx = ScopedVectorIndex::with_dimension(4);
+        let e = make_entry("x", vec![1.0, 0.0, 0.0, 0.0]);
+        idx.upsert_with_attrs("p", &e, attrs_of(Some(1), Some("A")))
+            .await
+            .unwrap();
+        let none = SearchFilter::default();
+        let holds = |sets: &[i64]| AclView::Allowed(sets.iter().copied().collect());
+        let search = |view: AclView| {
+            let idx = &idx;
+            let none = &none;
+            async move {
+                let vf = VectorFilter::new(&view, none);
+                idx.search_with_filter("p", &[1.0, 0.0, 0.0, 0.0], 5, &vf)
+                    .await
+                    .unwrap()
+                    .len()
+            }
+        };
+        let bound = |view: AclView| {
+            let vf = VectorFilter::new(&view, &none);
+            idx.visible_bound("p", &vf)
+        };
+        assert_eq!(
+            (search(holds(&[1])).await, search(holds(&[2])).await),
+            (1, 0)
+        );
+        assert_eq!((bound(holds(&[1])), bound(holds(&[2]))), (Some(1), Some(0)));
+
+        // The audience moves from set 1 to set 2 and the container from A to B.
+        assert!(idx.update_attrs(e.id, attrs_of(Some(2), Some("B"))));
+        assert_eq!(
+            (search(holds(&[1])).await, search(holds(&[2])).await),
+            (0, 1)
+        );
+        assert_eq!((bound(holds(&[1])), bound(holds(&[2]))), (Some(0), Some(1)));
+        let in_a = SearchFilter {
+            containers: vec!["A".into()],
+            ..Default::default()
+        };
+        let in_b = SearchFilter {
+            containers: vec!["B".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            idx.visible_bound("p", &VectorFilter::new(&AclView::Bypass, &in_a)),
+            Some(0)
+        );
+        assert_eq!(
+            idx.visible_bound("p", &VectorFilter::new(&AclView::Bypass, &in_b)),
+            Some(1)
+        );
+        // Unrestricted now: every view sees it.
+        assert!(idx.update_attrs(e.id, attrs_of(None, None)));
+        assert_eq!(search(holds(&[])).await, 1);
+        assert_eq!(
+            idx.visible_bound("p", &VectorFilter::new(&AclView::Bypass, &in_b)),
+            Some(0)
+        );
+        idx.membership_consistent().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_delete_or_a_rescope_removes_the_entry_from_the_lists() {
+        let idx = ScopedVectorIndex::with_dimension(4);
+        let a = make_entry("a", vec![1.0, 0.0, 0.0, 0.0]);
+        let b = make_entry("b", vec![0.0, 1.0, 0.0, 0.0]);
+        idx.upsert_with_attrs("p", &a, attrs_of(Some(1), Some("A")))
+            .await
+            .unwrap();
+        idx.upsert_with_attrs("p", &b, attrs_of(Some(1), Some("A")))
+            .await
+            .unwrap();
+        let view = AclView::Allowed([1_i64].into_iter().collect());
+        let none = SearchFilter::default();
+        let vf = VectorFilter::new(&view, &none);
+        assert_eq!(idx.visible_bound("p", &vf), Some(2));
+        idx.delete(a.id).await.unwrap();
+        assert_eq!(idx.visible_bound("p", &vf), Some(1));
+        // An upsert of the same id replaces its old attribute row.
+        idx.upsert_with_attrs("p", &b, attrs_of(None, None))
+            .await
+            .unwrap();
+        let in_a = SearchFilter {
+            containers: vec!["A".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            idx.visible_bound("p", &VectorFilter::new(&AclView::Bypass, &in_a)),
+            Some(0)
+        );
+        // Moving to another partition leaves nothing behind in the first one.
+        idx.upsert_with_attrs("q", &b, attrs_of(Some(1), None))
+            .await
+            .unwrap();
+        assert_eq!(idx.visible_bound("p", &vf), Some(0));
+        assert_eq!(idx.visible_bound("q", &vf), Some(1));
+        idx.membership_consistent().unwrap();
+        let got = idx
+            .search_with_filter("p", &[0.0, 1.0, 0.0, 0.0], 5, &vf)
+            .await
+            .unwrap();
+        assert!(got.is_empty());
+    }
+
+    #[tokio::test]
+    async fn above_the_threshold_or_with_no_bound_the_graph_is_walked() {
+        let idx = ScopedVectorIndex::with_dimension(4);
+        let _ = exact_fixture(&idx).await;
+        let q = [0.1_f32, 0.2, 0.3, 0.4];
+        let none = SearchFilter::default();
+
+        // 75 entries in set 1 + unrestricted 75 + ... bound 150 > threshold 100: graph.
+        idx.set_exact_scan_below(100);
+        let view = AclView::Allowed([1_i64].into_iter().collect());
+        let vf = VectorFilter::new(&view, &none);
+        assert_eq!(idx.visible_bound("p", &vf), Some(150));
+        idx.search_with_filter("p", &q, 5, &vf).await.unwrap();
+        assert_eq!((idx.exact_searches(), idx.graph_searches()), (0, 1));
+        // At the threshold exactly it is exact.
+        idx.set_exact_scan_below(150);
+        idx.search_with_filter("p", &q, 5, &vf).await.unwrap();
+        assert_eq!((idx.exact_searches(), idx.graph_searches()), (1, 1));
+
+        // A bypass view with no container constraint has no bound, whatever the threshold.
+        idx.set_exact_scan_below(usize::MAX);
+        let vf = VectorFilter::new(&AclView::Bypass, &none);
+        assert_eq!(idx.visible_bound("p", &vf), None);
+        idx.search_with_filter("p", &q, 5, &vf).await.unwrap();
+        assert_eq!((idx.exact_searches(), idx.graph_searches()), (1, 2));
+
+        // A bypass view that names a facet other than a container has no bound either.
+        let filter = SearchFilter {
+            langs: vec!["en".into()],
+            ..Default::default()
+        };
+        let vf = VectorFilter::new(&AclView::Bypass, &filter);
+        assert_eq!(idx.visible_bound("p", &vf), None);
+    }
+
+    #[tokio::test]
+    async fn a_threshold_of_zero_never_scans_exactly() {
+        let idx = ScopedVectorIndex::with_dimension(4);
+        let _ = exact_fixture(&idx).await;
+        idx.set_exact_scan_below(0);
+        let view = AclView::Allowed(HashSet::new());
+        let none = SearchFilter::default();
+        let vf = VectorFilter::new(&view, &none);
+        assert_eq!(idx.visible_bound("p", &vf), Some(75));
+        for _ in 0..3 {
+            idx.search_with_filter("p", &[1.0, 0.0, 0.0, 0.0], 5, &vf)
+                .await
+                .unwrap();
+        }
+        assert_eq!((idx.exact_searches(), idx.graph_searches()), (0, 3));
+    }
+
+    #[tokio::test]
+    async fn the_exact_path_works_on_quantized_scalars() {
+        for scalar in [VectorScalar::F16, VectorScalar::I8] {
+            let idx = ScopedVectorIndex::with_options(4, scalar);
+            let data = exact_fixture(&idx).await;
+            let view = AclView::Allowed([2_i64].into_iter().collect());
+            let none = SearchFilter::default();
+            let vf = VectorFilter::new(&view, &none);
+            let q = [0.5_f32, 0.5, -0.5, 0.5];
+            let got = idx.search_with_filter("p", &q, 5, &vf).await.unwrap();
+            let want = brute_force(&data, &q, 5, &vf);
+            assert_eq!(idx.exact_searches(), 1, "{scalar:?}");
+            assert_eq!(got.len(), 5);
+            // Dequantized vectors may reorder near ties: the best hit is among the true top few.
+            let top: HashSet<Uuid> = brute_force(&data, &q, 12, &vf)
+                .into_iter()
+                .map(|w| w.0)
+                .collect();
+            assert!(top.contains(&got[0].entry.id), "{scalar:?} {want:?}");
+            assert!(got
+                .iter()
+                .all(|g| vf.matches(&data.iter().find(|(e, _)| e.id == g.entry.id).unwrap().1)));
+        }
     }
 }

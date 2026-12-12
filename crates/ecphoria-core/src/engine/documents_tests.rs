@@ -477,7 +477,10 @@ async fn a_document_of_only_headings_is_still_a_document() {
     )
     .await;
     assert_eq!(out.results[0].chunks, 1);
-    let st = e.document_stats(&scope(), P).await.unwrap();
+    let st = e
+        .document_stats(&scope(), P, &AclView::Bypass)
+        .await
+        .unwrap();
     assert_eq!((st.documents, st.sections), (1, 1));
 }
 
@@ -756,7 +759,10 @@ async fn stats_count_documents_sections_restricted_and_facets() {
         ],
     )
     .await;
-    let st = e.document_stats(&scope(), P).await.unwrap();
+    let st = e
+        .document_stats(&scope(), P, &AclView::Bypass)
+        .await
+        .unwrap();
     assert_eq!((st.documents, st.sections, st.restricted), (3, 9, 2));
     assert_eq!(
         st.by_source,
@@ -767,12 +773,56 @@ async fn stats_count_documents_sections_restricted_and_facets() {
     e.document_expire(&scope(), P, &["c/1".into()])
         .await
         .unwrap();
-    assert_eq!(e.document_stats(&scope(), P).await.unwrap().documents, 2);
-    let empty = e.document_stats(&scope(), "none").await.unwrap();
+    assert_eq!(
+        e.document_stats(&scope(), P, &AclView::Bypass)
+            .await
+            .unwrap()
+            .documents,
+        2
+    );
+    let empty = e
+        .document_stats(&scope(), "none", &AclView::Bypass)
+        .await
+        .unwrap();
     assert_eq!(
         (empty.documents, empty.sections, empty.last_ingest_at),
         (0, 0, None)
     );
+}
+
+#[tokio::test]
+async fn stats_under_a_restricted_view_do_not_count_what_it_may_not_see() {
+    let e = engine(false).await;
+    // One open document in ENG/confluence, one restricted document alone in OPS/sharepoint.
+    let mut secret = item("c/2", MD, acl(&["user:a@x.fr"]));
+    secret.facets.container = Some("OPS".into());
+    secret.facets.source = Some("sharepoint".into());
+    let mut later = item("c/3", MD, Some(vec![]));
+    later.facets.container = Some("OPS".into());
+    later.facets.source = Some("sharepoint".into());
+    ingest(&e, vec![item("c/1", MD, None), secret, later]).await;
+
+    let all = e
+        .document_stats(&scope(), P, &AclView::Bypass)
+        .await
+        .unwrap();
+    assert_eq!((all.documents, all.restricted), (3, 2));
+    assert_eq!(all.by_container.len(), 2);
+
+    let seen = e.document_stats(&scope(), P, &anon()).await.unwrap();
+    assert_eq!((seen.documents, seen.sections, seen.restricted), (1, 3, 0));
+    assert_eq!(seen.by_source, vec![("confluence".into(), 1)]);
+    assert_eq!(seen.by_container, vec![("ENG".into(), 1)]);
+    assert!(seen.last_ingest_at.is_some());
+
+    // A caller holding the principal sees that document's counts too (the view is the same type
+    // the searches use).
+    let held = e
+        .document_stats(&scope(), P, &view(&e, &["user:a@x.fr"]))
+        .await
+        .unwrap();
+    assert_eq!(held.documents, 2);
+    assert!(held.by_container.iter().any(|(c, _)| c == "OPS"));
 }
 
 /// Open item 3 of E2: a memory-API write on a document section's subject must not silently turn a
@@ -1030,6 +1080,12 @@ async fn a_follower_applying_expiry_rows_drops_the_sections() {
             paths(&search(e, "quorum", &anon(), &DocumentFilters::default()).await),
             vec!["c/2"]
         );
-        assert_eq!(e.document_stats(&scope(), P).await.unwrap().documents, 1);
+        assert_eq!(
+            e.document_stats(&scope(), P, &AclView::Bypass)
+                .await
+                .unwrap()
+                .documents,
+            1
+        );
     }
 }

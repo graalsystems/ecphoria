@@ -264,12 +264,13 @@ changed rather than when the import ran. See [Knowledge base](./knowledge-base.m
 ### Documents API (batch, permissions, search, read)
 
 ```bash
+POST /api/v1/documents          # writer/admin; {path, content, project?, valid_from?, metadata?}; a one-item batch (replicated), flat response
 POST /api/v1/documents/batch    # writer/admin; {project, documents:[{path, content, valid_from?, acl?, facets?, metadata?}]}
 POST /api/v1/documents/acl      # writer/admin; {project, updates:[{path, acl}]}  (null = unrestricted, [] = nobody)
 POST /api/v1/documents/expire   # writer/admin; {project, paths:[...]}
 POST /api/v1/documents/search   # service/admin; {project, query, k<=20, filters?, principals?}
 POST /api/v1/documents/read     # service/admin; {project, path, section?, filters?, principals?}
-GET  /api/v1/documents/stats    # counts by source/container, restricted documents
+GET  /api/v1/documents/stats    # counts by source/container, restricted documents (a reader counts only unrestricted documents)
 POST /api/v1/documents/prune    # now needs path_prefix or whole_project:true
 ```
 

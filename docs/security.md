@@ -143,6 +143,10 @@ from the request.
 - An API key with an unknown role string is rejected when the configuration loads.
 - `service` keys may POST only `/documents/search`, `/documents/read`, the read-only tools of `/mcp`
   and `GET /documents/stats`.
+- `GET /documents/stats` is not an audience-free count: `writer`, `service` and `admin` keys get the
+  whole tenant's counts (`restricted` included), but a `reader` key, which asserts no principals,
+  counts only the unrestricted documents. `restricted` is 0 for it and a source or container that
+  holds only restricted documents does not appear in `by_source` / `by_container`.
 
 **SQL and PG-wire.** SQL (`/query`, PG-wire, gRPC `Query`, the MCP `query` tool) cannot assert
 principals. A non-admin caller sees there only rows with no ACL; an admin there is a bypass caller.

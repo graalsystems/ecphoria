@@ -665,17 +665,7 @@ async fn batch_limits() {
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert_eq!(e["error"]["code"], "TOO_MANY_DOCUMENTS");
-    assert_eq!(
-        f.engine
-            .document_stats(
-                &ecphoria_core::memory::cognition::MemoryScope::tenant("acme"),
-                "kb"
-            )
-            .await
-            .unwrap()
-            .documents,
-        0
-    );
+    assert_eq!(section_count(&f, "kb").await, 0);
 
     // The pipeline's cap — 200 documents, ~8 MB — goes through the body limit.
     let body_text = format!(
@@ -849,7 +839,30 @@ async fn stats_report_documents_restrictions_and_facets() {
         vec![doc("c/1", MD, json!([A])), doc("c/2", MD, Value::Null)],
     )
     .await;
-    for key in [READER, SERVICE, WRITER, ADMIN] {
+    // Writer, service and admin count everything; a reader asserts no principals and counts only
+    // the unrestricted document (it must not learn that a restricted one exists).
+    for (key, expected, docs_by) in [
+        (
+            READER,
+            (json!(1), json!(2), json!(0)),
+            json!({"confluence": 1}),
+        ),
+        (
+            SERVICE,
+            (json!(2), json!(4), json!(1)),
+            json!({"confluence": 2}),
+        ),
+        (
+            WRITER,
+            (json!(2), json!(4), json!(1)),
+            json!({"confluence": 2}),
+        ),
+        (
+            ADMIN,
+            (json!(2), json!(4), json!(1)),
+            json!({"confluence": 2}),
+        ),
+    ] {
         let (s, b) = call(
             &f.app,
             "GET",
@@ -866,10 +879,13 @@ async fn stats_report_documents_restrictions_and_facets() {
                 b["sections"].clone(),
                 b["restricted"].clone()
             ),
-            (json!(2), json!(4), json!(1))
+            expected
         );
-        assert_eq!(b["by_source"], json!({"confluence": 2}));
-        assert_eq!(b["by_container"], json!({"ENG": 2}));
+        assert_eq!(b["by_source"], docs_by);
+        assert_eq!(
+            b["by_container"],
+            json!({"ENG": docs_by["confluence"].clone()})
+        );
         assert!(b["last_ingest_at"].is_string());
     }
     let (s, _) = call(&f.app, "GET", "/api/v1/documents/stats", READER, None, None).await;
@@ -924,6 +940,175 @@ async fn the_legacy_single_document_route_still_works() {
     )
     .await;
     assert_eq!((s, b["expired"].clone()), (StatusCode::OK, json!(0)));
+}
+
+/// Sections the project holds, counted as an admin (the whole tenant, restricted included).
+async fn section_count(f: &Fx, project: &str) -> Value {
+    let (s, b) = call(
+        &f.app,
+        "GET",
+        &format!("/api/v1/documents/stats?project={project}"),
+        ADMIN,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    b["sections"].clone()
+}
+
+async fn legacy(f: &Fx, key: &str, body: Value) -> (StatusCode, Value) {
+    call(&f.app, "POST", "/api/v1/documents", key, None, Some(body)).await
+}
+
+#[tokio::test]
+async fn the_legacy_single_document_route_needs_a_writer_role() {
+    let f = fx().await;
+    let body = json!({"path": "docs/a.md", "content": MD, "project": "kb"});
+    for key in [READER, SERVICE, AGENT] {
+        let (s, b) = legacy(&f, key, body.clone()).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{key}: {b}");
+        // reader and service are refused by the middleware (writes), the agent by the handler.
+        if key == AGENT {
+            assert_eq!(b["error"]["code"], "FORBIDDEN");
+        }
+    }
+    for key in [WRITER, ADMIN] {
+        let (s, b) = legacy(&f, key, body.clone()).await;
+        assert_eq!(s, StatusCode::OK, "{key}: {b}");
+    }
+    // Nothing was written by the refused callers: the writer's two sections are all there is.
+    assert_eq!(section_count(&f, "kb").await, 2);
+}
+
+#[tokio::test]
+async fn the_legacy_route_confirms_an_unchanged_document_and_supersedes_a_changed_section() {
+    let f = fx().await;
+    let body = |content: &str| json!({"path": "docs/a.md", "content": content, "project": "kb"});
+    let (_, b) = legacy(&f, WRITER, body(MD)).await;
+    assert_eq!(
+        (b["chunks"].clone(), b["inserted"].clone()),
+        (json!(2), json!(2))
+    );
+    // Same content: every section confirmed, nothing new written.
+    let (s, b) = legacy(&f, WRITER, body(MD)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        (
+            b["inserted"].clone(),
+            b["superseded"].clone(),
+            b["confirmed"].clone()
+        ),
+        (json!(0), json!(0), json!(2))
+    );
+    // One section changes: that one is superseded, the other confirmed.
+    let changed = MD.replace(
+        "Promote the standby.",
+        "Promote the standby, then fence the old leader.",
+    );
+    let (_, b) = legacy(&f, WRITER, body(&changed)).await;
+    assert_eq!(
+        (
+            b["inserted"].clone(),
+            b["superseded"].clone(),
+            b["confirmed"].clone()
+        ),
+        (json!(0), json!(1), json!(1))
+    );
+    // A section that vanished from the source is expired.
+    let (_, b) = legacy(&f, WRITER, body("# Runbook\n\nzebra quorum lease.\n")).await;
+    assert_eq!(
+        (b["removed"].clone(), b["confirmed"].clone()),
+        (json!(1), json!(1))
+    );
+    // The response keeps its flat legacy fields.
+    for k in [
+        "path",
+        "chunks",
+        "inserted",
+        "superseded",
+        "confirmed",
+        "removed",
+        "updated",
+    ] {
+        assert!(b.get(k).is_some(), "missing {k}: {b}");
+    }
+    assert_eq!(b["path"], "docs/a.md");
+}
+
+#[tokio::test]
+async fn the_legacy_route_without_a_project_stores_sections_without_one() {
+    let f = fx().await;
+    let body = json!({"path": "docs/np.md", "content": MD});
+    let (s, b) = legacy(&f, WRITER, body.clone()).await;
+    assert_eq!(
+        (s, b["inserted"].clone()),
+        (StatusCode::OK, json!(2)),
+        "{b}"
+    );
+    // Re-ingesting finds its own sections again (no duplicates), as it always did.
+    let (_, b) = legacy(&f, WRITER, body).await;
+    assert_eq!(
+        (b["inserted"].clone(), b["confirmed"].clone()),
+        (json!(0), json!(2))
+    );
+    let (_, b) = call(
+        &f.app,
+        "POST",
+        "/api/v1/query",
+        ADMIN,
+        None,
+        Some(json!({"sql": "SELECT count(*) AS n FROM memories WHERE mem_type = 'chunk' AND project IS NULL AND state = 'active'"})),
+    )
+    .await;
+    assert_eq!(b["rows"][0]["n"], 2, "{b}");
+}
+
+/// The batch route's rule for a document section: the request states the audience in full, so no
+/// `acl` is "unrestricted" and replaces a stored one. The legacy route is the same one-item batch
+/// and must not behave differently (neither widen less nor more than the batch route).
+#[tokio::test]
+async fn the_legacy_route_applies_the_batch_routes_audience_rule() {
+    let f = fx().await;
+    batch(
+        &f.app,
+        vec![doc("c/1", MD, json!([A])), doc("c/2", MD, json!([A]))],
+    )
+    .await;
+    assert!(search(&f.app, SERVICE, Some(json!([])), "zebra")
+        .await
+        .is_empty());
+
+    // c/2 through the batch route with no acl; c/1 through the legacy route with no acl.
+    let (_, b) = post(
+        &f.app,
+        "/batch",
+        WRITER,
+        json!({"project": "kb", "documents": [{"path": "c/2", "content": MD}]}),
+    )
+    .await;
+    let batch_result = b["results"][0].clone();
+    let (s, legacy_result) = legacy(
+        &f,
+        WRITER,
+        json!({"path": "c/1", "content": MD, "project": "kb"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    for k in [
+        "chunks",
+        "inserted",
+        "superseded",
+        "confirmed",
+        "updated",
+        "removed",
+    ] {
+        assert_eq!(batch_result[k], legacy_result[k], "{k}");
+    }
+    assert_eq!(
+        search(&f.app, SERVICE, Some(json!([])), "zebra").await,
+        vec!["c/1", "c/2"]
+    );
 }
 
 // ── MCP: search_documents, read_document, context_pack ──────────────────────────────────────
