@@ -1981,6 +1981,62 @@ async fn event_vector_index_reloads_on_startup() {
     );
 }
 
+#[tokio::test]
+async fn a_first_start_finds_no_saved_event_index_and_a_broken_one_is_told_apart() {
+    use super::{read_saved_event_index, SavedEventIndex};
+    use crate::memory::semantic::{SemanticEntry, SemanticStore};
+    let dir = tempfile::tempdir().unwrap();
+
+    // Never saved: neither the directory nor its commit record exists. Not a failure.
+    let missing = dir.path().join("never-created");
+    assert!(matches!(
+        read_saved_event_index(&missing),
+        SavedEventIndex::Absent
+    ));
+    let empty = dir.path().join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    assert!(matches!(
+        read_saved_event_index(&empty),
+        SavedEventIndex::Absent
+    ));
+
+    // Saved and readable.
+    let saved = dir.path().join("saved");
+    let store = SemanticStore::with_dimension(4).unwrap();
+    store
+        .upsert(&SemanticEntry {
+            id: uuid::Uuid::new_v4(),
+            content: "hello".into(),
+            embedding: vec![0.1, 0.2, 0.3, 0.4],
+            metadata: serde_json::json!({}),
+        })
+        .await
+        .unwrap();
+    store.save(&saved).unwrap();
+    match read_saved_event_index(&saved) {
+        SavedEventIndex::Loaded(s) => assert_eq!(s.len(), 1),
+        _ => panic!("a saved index must be reloaded"),
+    }
+
+    // Saved and broken: the commit record is there, what it describes cannot be read.
+    std::fs::write(saved.join("metadata.json"), b"{ not json").unwrap();
+    assert!(matches!(
+        read_saved_event_index(&saved),
+        SavedEventIndex::Unreadable(_)
+    ));
+
+    // And a file-backed engine on a fresh directory starts with an empty index.
+    let mut c = CoreConfig::default();
+    c.embedding.dimension = 4;
+    c.memory.episodic.db_path = dir.path().join("ep.duckdb").to_string_lossy().into_owned();
+    c.memory.state.db_path = dir.path().join("st.db").to_string_lossy().into_owned();
+    c.memory.cognition.db_path = dir.path().join("cog.duckdb").to_string_lossy().into_owned();
+    c.runtime.db_path = ":memory:".into();
+    c.memory.semantic.index_dir = missing.to_string_lossy().into_owned();
+    let engine = EcphoriaEngine::new(c).await.unwrap();
+    assert_eq!(engine.semantic_count(), 0);
+}
+
 #[test]
 fn parse_extracted_facts_handles_fenced_json() {
     let text = "Sure!\n```json\n[{\"subject\":\"city\",\"content\":\"Lives in Paris\"},\

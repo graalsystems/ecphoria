@@ -268,9 +268,11 @@ impl EcphoriaEngine {
                 && !index_dir.is_empty()
                 && index_dir != ":memory:"
             {
-                match SemanticStore::load(std::path::Path::new(index_dir)) {
-                    Ok(s) => Some(s),
-                    Err(e) => {
+                match read_saved_event_index(Path::new(index_dir)) {
+                    SavedEventIndex::Loaded(s) => Some(*s),
+                    // A first start: an empty index is the right answer, not a failure to report.
+                    SavedEventIndex::Absent => None,
+                    SavedEventIndex::Unreadable(e) => {
                         // Rebuildable: events re-embed on demand, so carry on with an empty index.
                         tracing::error!(
                             error = %e, path = %index_dir,
@@ -5584,6 +5586,27 @@ const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<EcphoriaEngine>();
 };
+
+/// What a start finds where the event vector index is saved.
+pub(crate) enum SavedEventIndex {
+    /// Nothing was ever saved there: a first start, or a store that never held an event.
+    Absent,
+    Loaded(Box<SemanticStore>),
+    /// A saved index is there and cannot be read: worth an error line and a count.
+    Unreadable(crate::Error),
+}
+
+/// Read the event vector index saved under `dir`, telling "never saved" from "saved and broken".
+/// The saved index's commit record is its `metadata.json`: without it there is nothing to reload.
+pub(crate) fn read_saved_event_index(dir: &Path) -> SavedEventIndex {
+    if !dir.join("metadata.json").exists() {
+        return SavedEventIndex::Absent;
+    }
+    match SemanticStore::load(dir) {
+        Ok(store) => SavedEventIndex::Loaded(Box::new(store)),
+        Err(e) => SavedEventIndex::Unreadable(e),
+    }
+}
 
 /// The agent runtime — see [`agentic`]. Gated: `--no-default-features` builds a memory-only
 /// engine that cannot run an agent at all.
