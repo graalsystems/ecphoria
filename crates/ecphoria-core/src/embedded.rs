@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use crate::config::CoreConfig;
 use crate::engine::EcphoriaEngine;
+use crate::memory::acl::SearchFilter;
 use crate::memory::cognition::{Memory, MemoryAdd, MemoryHit, MemoryInput, MemoryScope};
 use crate::Result;
 
@@ -96,6 +97,35 @@ impl Ecphoria {
         self.engine
             .memory_search(query, &MemoryScope::user(user), k)
             .await
+    }
+
+    /// [`Self::recall`] as a caller holding `principals`: rows with an ACL are returned only when it
+    /// intersects them (none ⇒ unrestricted rows only). The facade itself is in-process and trusted,
+    /// so plain [`Self::recall`] sees every row; use this when acting on behalf of a person.
+    pub async fn recall_as(
+        &self,
+        user: &str,
+        query: &str,
+        k: usize,
+        principals: &[String],
+    ) -> Result<Vec<MemoryHit>> {
+        let scope = MemoryScope::user(user);
+        let view = self.engine.acl_view(&scope.tenant_id, principals);
+        self.engine
+            .memory_search_with_view(query, &scope, k, &SearchFilter::default(), None, &view)
+            .await
+    }
+
+    /// [`Self::all`] as a caller holding `principals` (see [`Self::recall_as`]).
+    pub async fn all_as(
+        &self,
+        user: &str,
+        limit: usize,
+        principals: &[String],
+    ) -> Result<Vec<Memory>> {
+        let scope = MemoryScope::user(user);
+        let view = self.engine.acl_view(&scope.tenant_id, principals);
+        self.engine.memory_all_with_view(&scope, limit, &view).await
     }
 
     /// All active memories for `user`, importance-ordered.

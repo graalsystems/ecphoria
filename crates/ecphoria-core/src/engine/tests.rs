@@ -134,8 +134,8 @@ async fn semantic_index_persists_across_reopen() {
 /// Deterministic in-process embedding provider for cognition tests. Every text embeds to the
 /// same unit vector, so any two memories in a scope are exact near-duplicates (cosine = 1.0) —
 /// which deterministically drives the semantic dedup/merge path without a network backend.
-struct ConstEmbedding {
-    dim: usize,
+pub(crate) struct ConstEmbedding {
+    pub(crate) dim: usize,
 }
 
 #[async_trait::async_trait]

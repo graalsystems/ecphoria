@@ -243,6 +243,9 @@ pub struct ContextPackRequest {
     pub k: usize,
     #[serde(default)]
     pub project: Option<String>,
+    /// Principals asserted for the end user (see [`MemorySearchRequest::principals`]).
+    #[serde(default)]
+    pub principals: Option<Vec<String>>,
     #[serde(default)]
     pub tenant_id: Option<String>,
     #[serde(default)]
@@ -602,6 +605,29 @@ pub struct MemorySearchRequest {
     /// floor; not a reliable "the corpus has no answer" test. Ignored without an embedding provider.
     #[serde(default)]
     pub min_similarity: Option<f32>,
+    /// Principals the caller asserts the end user holds (`user:a@x.fr`, `group:eng`, ...). Only a
+    /// `service` or `admin` key may send them; the `X-Ecphoria-Principals` header is the
+    /// alternative and this field wins. Omitted, a non-admin caller sees unrestricted rows only.
+    #[serde(default)]
+    pub principals: Option<Vec<String>>,
+    /// Keep only memories whose `source` facet is one of these.
+    #[serde(default)]
+    pub sources: Vec<String>,
+    /// Keep only memories whose `container` facet is one of these.
+    #[serde(default)]
+    pub containers: Vec<String>,
+    /// Keep only memories whose `lang` facet is one of these.
+    #[serde(default)]
+    pub langs: Vec<String>,
+    /// Keep memories modified at or after this instant (RFC 3339).
+    #[serde(default)]
+    pub modified_after: Option<String>,
+    /// Keep memories modified strictly before this instant (RFC 3339).
+    #[serde(default)]
+    pub modified_before: Option<String>,
+    /// Keep documents whose path starts with this prefix.
+    #[serde(default)]
+    pub path_prefix: Option<String>,
 }
 
 /// Grant a user read access to another user's memories (within the token's tenant).

@@ -115,6 +115,10 @@ impl AclRegistry {
         };
         let mut out = HashSet::new();
         for p in principals {
+            // An empty principal is meaningless; it must never match (`[""]` hashes like `[]`).
+            if p.is_empty() {
+                continue;
+            }
             if let Some(ids) = t.by_principal.get(p) {
                 out.extend(ids.iter().copied());
             }
@@ -164,6 +168,38 @@ impl AclView {
             (AclView::Bypass, _) => true,
             (_, None) => true,
             (AclView::Allowed(s), Some(id)) => s.contains(&id),
+        }
+    }
+
+    /// Whether this view applies no ACL filtering at all.
+    pub fn is_bypass(&self) -> bool {
+        matches!(self, AclView::Bypass)
+    }
+
+    /// May a memory carrying this (hydrated) `Memory.acl` be shown? `None` is unrestricted; an
+    /// unknown set hydrates to `Some([])`, whose id is in nobody's allowed list. The set id is
+    /// only hashed for a restricted row under a non-bypass view, so an unrestricted corpus pays
+    /// one `Option` check per row.
+    pub fn permits_acl(&self, acl: Option<&[String]>) -> bool {
+        match (self, acl) {
+            (AclView::Bypass, _) | (_, None) => true,
+            (AclView::Allowed(s), Some(p)) => s.contains(&acl_set_id(p)),
+        }
+    }
+
+    /// SQL fragment (`" AND (acl_set IS NULL OR acl_set IN (…))"`, or `""` for [`Self::Bypass`])
+    /// restricting a query over `memories` to the rows this view permits. `col` is the (possibly
+    /// alias-qualified) `acl_set` column. Ids are `i64`s formatted by us, never caller text.
+    pub fn sql_clause(&self, col: &str) -> String {
+        match self {
+            AclView::Bypass => String::new(),
+            AclView::Allowed(s) if s.is_empty() => format!(" AND {col} IS NULL"),
+            AclView::Allowed(s) => {
+                let mut ids: Vec<i64> = s.iter().copied().collect();
+                ids.sort_unstable();
+                let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+                format!(" AND ({col} IS NULL OR {col} IN ({list}))")
+            }
         }
     }
 }
@@ -356,6 +392,40 @@ mod tests {
         assert!(eng_member.permits(None));
         assert!(eng_member.permits(Some(eng)));
         assert!(!eng_member.permits(Some(nobody)));
+    }
+
+    #[test]
+    fn empty_principal_matches_nothing_and_acl_checks_agree_with_set_ids() {
+        let r = AclRegistry::new();
+        let blank = r.register("t", &s(&[""]));
+        let nobody = r.register("t", &[]);
+        assert_eq!(blank, nobody, "[\"\"] and [] share an id by construction");
+        // A caller asserting "" must not read the rows of that id.
+        assert!(r.allowed_sets("t", &s(&[""])).is_empty());
+
+        let eng = r.register("t", &s(&["group:eng"]));
+        r.register("t", &s(&["group:eng", "user:z@x.fr"]));
+        let v = AclView::Allowed(r.allowed_sets("t", &s(&["group:eng"])));
+        assert!(v.permits_acl(None));
+        assert!(v.permits_acl(Some(&s(&["group:eng", "user:z@x.fr"]))));
+        assert!(!v.permits_acl(Some(&s(&["group:hr"]))));
+        assert!(!v.permits_acl(Some(&[])), "[] is visible to nobody");
+        assert!(AclView::Bypass.permits_acl(Some(&[])));
+        assert!(v.permits(Some(eng)));
+    }
+
+    #[test]
+    fn sql_clause_shapes() {
+        assert_eq!(AclView::Bypass.sql_clause("acl_set"), "");
+        assert_eq!(
+            AclView::unrestricted_only().sql_clause("m.acl_set"),
+            " AND m.acl_set IS NULL"
+        );
+        let v = AclView::Allowed(HashSet::from([5, -3]));
+        assert_eq!(
+            v.sql_clause("acl_set"),
+            " AND (acl_set IS NULL OR acl_set IN (-3,5))"
+        );
     }
 
     fn ts(d: u32) -> DateTime<Utc> {

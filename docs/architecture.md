@@ -175,6 +175,17 @@ order*. Recall is flat from 50 to 200k memories. The index is advisory — candi
 from DuckDB under the `state='active'` + exact-scope filter, so a stale entry can never surface a
 superseded or out-of-scope memory. See `docs/benchmarks-kb.md`.
 
+**Per-memory ACLs filter before candidate generation, not after.** A caller's view (the ACL sets
+that intersect the principals it asserts, resolved once per request in the gateway —
+`auth::principals::resolve_view`) is applied *inside* both arms: the vector arm runs usearch's
+`filtered_search`, whose predicate (ACL set + project + facets, held in an in-memory map keyed by the
+vector key) is evaluated during graph traversal, so a view that admits 1% of the corpus still returns
+exactly `k` neighbours; the lexical arm enumerates FTS5 matches best-first (the ACL set and the facets
+are columns of the side table) until it has found enough permitted ones. Over-fetching and filtering
+afterwards would lose recall in proportion to the selectivity. Candidates are still re-read from
+DuckDB and re-checked against the view, so a stale index entry can only under-return. A tenant that
+has no restricted memory pays nothing: `acl_set IS NULL` short-circuits before any hashing.
+
 Widths are **configurable** (`cognition.retrieval_scan_cap`, `retrieval_pool`) — read-path knobs for
 tuning/A-B. *Measured note:* widening the pool alone is neutral on recall@5 on LoCoMo; the levers
 that move it are `extraction=llm` (atomic facts) and reranking. See `docs/benchmarks-locomo.md`,

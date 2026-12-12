@@ -271,6 +271,13 @@ pub struct CognitionConfig {
     /// Fused candidate pool kept after RRF (read-path) for the importance blend + rerank + top-k.
     #[serde(default = "default_retrieval_pool")]
     pub retrieval_pool: usize,
+    /// Ceiling on ranked lexical matches **read** (permitted or not) while looking for
+    /// `retrieval_scan_cap` candidates a caller's ACL allows. The enumeration stops early once it
+    /// has enough permitted rows; this only bounds the worst case — a caller who may see almost
+    /// nothing in a huge match set. Reaching it is logged and counted
+    /// (`ecphoria_lexical_acl_ceiling_total`): that caller's keyword recall may be incomplete.
+    #[serde(default = "default_retrieval_lexical_max_examined")]
+    pub retrieval_lexical_max_examined: usize,
     #[serde(default)]
     pub graph_expansion: bool,
     /// Auto-populate knowledge-graph edges from each added memory via deterministic triple
@@ -323,6 +330,7 @@ impl Default for CognitionConfig {
             max_memories_per_scope: 0,
             retrieval_scan_cap: default_retrieval_scan_cap(),
             retrieval_pool: default_retrieval_pool(),
+            retrieval_lexical_max_examined: default_retrieval_lexical_max_examined(),
             graph_expansion: false,
             auto_graph: false,
             retrieval_importance_weight: default_importance_weight(),
@@ -369,6 +377,12 @@ fn default_read_pool_size() -> usize {
 /// fetched (kept symmetric so hybrid fusion isn't dominated by one arm). Also the graph-edge cap.
 fn default_retrieval_scan_cap() -> usize {
     2048
+}
+
+/// Ranked lexical matches read at most while collecting permitted candidates (10x the scan cap
+/// default: a caller allowed ~10 % of the matches still fills the window).
+fn default_retrieval_lexical_max_examined() -> usize {
+    20_000
 }
 
 /// Fused candidates kept after RRF for the importance blend + rerank + top-k.

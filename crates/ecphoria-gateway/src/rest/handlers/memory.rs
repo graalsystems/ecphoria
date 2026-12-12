@@ -11,9 +11,13 @@ use ecphoria_core::EcphoriaEngine;
 
 use crate::rest::models::*;
 
+use ecphoria_core::memory::acl::SearchFilter;
+
+use crate::auth::principals::{scrub_hits, scrub_memories, scrub_memory, PrincipalsHeader};
+
 use super::{
-    api_error, api_ok, cluster_write_error, effective_tenant, memory_error, parse_as_of,
-    scope_with_header, TenantHeader,
+    api_error, api_ok, cluster_write_error, echo_memory, effective_tenant, memory_error,
+    parse_as_of, scope_with_header, view_for_memory, view_of, TenantHeader,
 };
 
 /// `POST /api/v1/memories` — write a memory, or **propose** one with `?status=pending`.
@@ -26,6 +30,7 @@ pub async fn memory_add_or_propose(
     state: State<Arc<EcphoriaEngine>>,
     auth: Option<Extension<crate::auth::middleware::AuthContext>>,
     tenant_header: Option<Extension<TenantHeader>>,
+    principals: PrincipalsHeader,
     cluster: Option<
         Extension<std::sync::Arc<tokio::sync::RwLock<ecphoria_cluster::ClusterCoordinator>>>,
     >,
@@ -33,9 +38,9 @@ pub async fn memory_add_or_propose(
     body: Json<MemoryAddRequest>,
 ) -> Response {
     if params.status.as_deref() == Some("pending") {
-        return memory_propose(state, auth, tenant_header, body).await;
+        return memory_propose(state, auth, tenant_header, principals, body).await;
     }
-    memory_add(state, auth, tenant_header, cluster, body).await
+    memory_add(state, auth, tenant_header, principals, cluster, body).await
 }
 
 /// Add a memory through the cognition pipeline (dedup / contradiction / importance).
@@ -45,6 +50,7 @@ pub async fn memory_add(
     State(engine): State<Arc<EcphoriaEngine>>,
     auth: Option<Extension<crate::auth::middleware::AuthContext>>,
     tenant_header: Option<Extension<TenantHeader>>,
+    principals: PrincipalsHeader,
     cluster: Option<
         Extension<std::sync::Arc<tokio::sync::RwLock<ecphoria_cluster::ClusterCoordinator>>>,
     >,
@@ -82,6 +88,13 @@ pub async fn memory_add(
         facets: Default::default(),
     };
 
+    // What the caller gets back is what it may read: a write that confirms or merges into an
+    // existing row it cannot see must not hand that row back.
+    let view = match view_of(&engine, &auth, &input.scope.tenant_id, &principals, None) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+
     // Cluster mode: run cognition on the leader to materialize the change-set, then replicate it
     // through the Raft log (never apply directly off-leader). Followers replay identical rows.
     if let Some(Extension(coord)) = cluster {
@@ -92,13 +105,13 @@ pub async fn memory_add(
         let coord = coord.read().await;
         let ar = ecphoria_cluster::raft::types::AppRequest::MemoryUpsert { rows };
         return match coord.client_write(ar).await {
-            Ok(_) => api_ok(serde_json::to_value(result).unwrap_or_default()),
+            Ok(_) => api_ok(echo_added(&view, result)),
             Err(e) => cluster_write_error(e),
         };
     }
 
     match engine.memory_add(input).await {
-        Ok(added) => api_ok(serde_json::to_value(added).unwrap_or_default()),
+        Ok(added) => api_ok(echo_added(&view, added)),
         Err(e) => memory_error(e),
     }
 }
@@ -345,6 +358,7 @@ pub async fn memory_search(
     State(engine): State<Arc<EcphoriaEngine>>,
     auth: Option<Extension<crate::auth::middleware::AuthContext>>,
     tenant_header: Option<Extension<TenantHeader>>,
+    principals: PrincipalsHeader,
     Json(req): Json<MemorySearchRequest>,
 ) -> Response {
     metrics::counter!("ecphoria_rest_requests_total", "endpoint" => "memory_search").increment(1);
@@ -357,23 +371,88 @@ pub async fn memory_search(
         req.agent_id.as_deref(),
         req.session_id.as_deref(),
     );
+    let view = match view_of(
+        &engine,
+        &auth,
+        &scope.tenant_id,
+        &principals,
+        req.principals.as_deref(),
+    ) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let filter = match search_filter(&req) {
+        Ok(f) => f,
+        Err(r) => return r,
+    };
     let result = if req.shared {
-        engine.memory_search_shared(&req.query, &scope, req.k).await
+        engine
+            .memory_search_shared_with_view(&req.query, &scope, req.k, &filter, &view)
+            .await
     } else {
         engine
-            .memory_search_filtered(
+            .memory_search_with_view(
                 &req.query,
                 &scope,
                 req.k,
-                req.project.as_deref(),
+                &filter,
                 req.min_similarity,
+                &view,
             )
             .await
     };
     match result {
-        Ok(hits) => api_ok(serde_json::json!({ "results": hits, "count": hits.len() })),
+        Ok(mut hits) => {
+            scrub_hits(&view, &mut hits);
+            api_ok(serde_json::json!({ "results": hits, "count": hits.len() }))
+        }
         Err(e) => memory_error(e),
     }
+}
+
+/// The [`SearchFilter`] a search request asks for (project + document facets).
+#[allow(clippy::result_large_err)] // `Response` is what every handler returns on refusal.
+fn search_filter(req: &MemorySearchRequest) -> std::result::Result<SearchFilter, Response> {
+    fn parse(
+        name: &str,
+        v: &Option<String>,
+    ) -> std::result::Result<Option<chrono::DateTime<chrono::Utc>>, String> {
+        match v {
+            None => Ok(None),
+            Some(s) => chrono::DateTime::parse_from_rfc3339(s)
+                .map(|d| Some(d.with_timezone(&chrono::Utc)))
+                .map_err(|_| format!("{name} must be an RFC 3339 timestamp")),
+        }
+    }
+    let bad = |msg: String| api_error(StatusCode::BAD_REQUEST, "INVALID_FILTER", msg);
+    Ok(SearchFilter {
+        project: req.project.clone(),
+        sources: req.sources.clone(),
+        containers: req.containers.clone(),
+        langs: req.langs.clone(),
+        modified_after: parse("modified_after", &req.modified_after).map_err(bad)?,
+        modified_before: parse("modified_before", &req.modified_before).map_err(bad)?,
+        path_prefix: req.path_prefix.clone(),
+    })
+}
+
+/// A write's result for a caller whose view may not permit the row it landed on.
+pub(crate) fn echo_added(
+    view: &ecphoria_core::memory::acl::AclView,
+    added: impl serde::Serialize,
+) -> serde_json::Value {
+    let mut value = serde_json::to_value(added).unwrap_or_default();
+    if let Some(obj) = value.as_object_mut() {
+        if let Some(raw) = obj.remove("memory") {
+            let echoed =
+                match serde_json::from_value::<ecphoria_core::memory::cognition::Memory>(raw) {
+                    Ok(m) => echo_memory(view, m),
+                    Err(_) => serde_json::Value::Null,
+                };
+            obj.insert("memory".into(), echoed);
+        }
+    }
+    value
 }
 
 /// POST /api/v1/memories/grants — grant a user read access to another user's memories (tenant from
@@ -470,6 +549,7 @@ pub async fn memory_list(
     State(engine): State<Arc<EcphoriaEngine>>,
     auth: Option<Extension<crate::auth::middleware::AuthContext>>,
     tenant_header: Option<Extension<TenantHeader>>,
+    principals: PrincipalsHeader,
     axum::extract::Query(params): axum::extract::Query<MemoryListParams>,
 ) -> Response {
     metrics::counter!("ecphoria_rest_requests_total", "endpoint" => "memory_list").increment(1);
@@ -492,16 +572,23 @@ pub async fn memory_list(
             _ => None,
         },
     };
+    let view = match view_of(&engine, &auth, &scope.tenant_id, &principals, None) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     match engine
-        .memory_list(&scope, params.limit, params.offset, &filter)
+        .memory_list_with_view(&scope, params.limit, params.offset, &filter, &view)
         .await
     {
-        Ok(mems) => api_ok(serde_json::json!({
+        Ok(mut mems) => {
+            scrub_memories(&view, &mut mems);
+            api_ok(serde_json::json!({
             "memories": mems,
             "count": mems.len(),
             "limit": params.limit,
             "offset": params.offset,
-        })),
+            }))
+        }
         Err(e) => memory_error(e),
     }
 }
@@ -511,6 +598,7 @@ pub async fn memory_get(
     State(engine): State<Arc<EcphoriaEngine>>,
     auth: Option<Extension<crate::auth::middleware::AuthContext>>,
     tenant_header: Option<Extension<TenantHeader>>,
+    principals: PrincipalsHeader,
     Path(id): Path<String>,
 ) -> Response {
     metrics::counter!("ecphoria_rest_requests_total", "endpoint" => "memory_get").increment(1);
@@ -525,12 +613,16 @@ pub async fn memory_get(
         }
     };
     let tenant = effective_tenant(&auth, &tenant_header);
-    let got = match tenant {
-        Some(t) => engine.memory_get_scoped(uuid, &t).await,
-        None => engine.memory_get(uuid).await,
+    let view = match view_for_memory(&engine, &auth, tenant.as_deref(), uuid, &principals).await {
+        Ok(v) => v,
+        Err(r) => return r,
     };
-    match got {
-        Ok(Some(m)) => api_ok(serde_json::to_value(m).unwrap_or_default()),
+    // A row the view does not permit is indistinguishable from one that does not exist: 404.
+    match engine
+        .memory_get_with_view(uuid, tenant.as_deref(), &view)
+        .await
+    {
+        Ok(Some(m)) => api_ok(echo_memory(&view, m)),
         Ok(None) => api_error(
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
@@ -586,6 +678,7 @@ pub async fn memory_update(
     cluster: Option<
         Extension<std::sync::Arc<tokio::sync::RwLock<ecphoria_cluster::ClusterCoordinator>>>,
     >,
+    principals: PrincipalsHeader,
     Path(id): Path<String>,
     Json(req): Json<MemoryPatchRequest>,
 ) -> Response {
@@ -614,6 +707,11 @@ pub async fn memory_update(
         );
     }
     let tenant = effective_tenant(&auth, &tenant_header);
+    // A writer may correct a row it cannot read; it just gets no content back.
+    let view = match view_for_memory(&engine, &auth, tenant.as_deref(), uuid, &principals).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
 
     // Cluster mode: materialize the update on the leader, then replicate via the Raft log so every
     // node applies the identical row (never mutate off-leader). Followers replay MemoryUpsert.
@@ -635,13 +733,13 @@ pub async fn memory_update(
         let coord = coord.read().await;
         let ar = ecphoria_cluster::raft::types::AppRequest::MemoryUpsert { rows };
         return match coord.client_write(ar).await {
-            Ok(_) => api_ok(serde_json::to_value(updated).unwrap_or_default()),
+            Ok(_) => api_ok(echo_memory(&view, updated)),
             Err(e) => cluster_write_error(e),
         };
     }
 
     match engine.memory_update(uuid, patch, tenant.as_deref()).await {
-        Ok(Some(m)) => api_ok(serde_json::to_value(m).unwrap_or_default()),
+        Ok(Some(m)) => api_ok(echo_memory(&view, m)),
         Ok(None) => api_error(
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
@@ -666,6 +764,7 @@ pub async fn memory_history_by_subject(
     State(engine): State<Arc<EcphoriaEngine>>,
     auth: Option<Extension<crate::auth::middleware::AuthContext>>,
     tenant_header: Option<Extension<TenantHeader>>,
+    principals: PrincipalsHeader,
     axum::extract::Query(q): axum::extract::Query<MemoryHistoryQuery>,
 ) -> Response {
     metrics::counter!("ecphoria_rest_requests_total", "endpoint" => "memory_history_by_subject")
@@ -685,12 +784,22 @@ pub async fn memory_history_by_subject(
         q.agent_id.as_deref(),
         q.session_id.as_deref(),
     );
-    match engine.memory_history(&scope, &q.subject).await {
-        Ok(memories) => api_ok(serde_json::json!({
-            "subject": q.subject,
-            "count": memories.len(),
-            "memories": memories,
-        })),
+    let view = match view_of(&engine, &auth, &scope.tenant_id, &principals, None) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match engine
+        .memory_history_with_view(&scope, &q.subject, &view)
+        .await
+    {
+        Ok(mut memories) => {
+            scrub_memories(&view, &mut memories);
+            api_ok(serde_json::json!({
+                "subject": q.subject,
+                "count": memories.len(),
+                "memories": memories,
+            }))
+        }
         Err(e) => memory_error(e),
     }
 }
@@ -699,6 +808,7 @@ pub async fn memory_history(
     State(engine): State<Arc<EcphoriaEngine>>,
     auth: Option<Extension<crate::auth::middleware::AuthContext>>,
     tenant_header: Option<Extension<TenantHeader>>,
+    principals: PrincipalsHeader,
     Path(id): Path<String>,
 ) -> Response {
     metrics::counter!("ecphoria_rest_requests_total", "endpoint" => "memory_history").increment(1);
@@ -713,10 +823,13 @@ pub async fn memory_history(
         }
     };
     let tenant = effective_tenant(&auth, &tenant_header);
-    let fetched = match tenant {
-        Some(t) => engine.memory_get_scoped(uuid, &t).await,
-        None => engine.memory_get(uuid).await,
+    let view = match view_for_memory(&engine, &auth, tenant.as_deref(), uuid, &principals).await {
+        Ok(v) => v,
+        Err(r) => return r,
     };
+    let fetched = engine
+        .memory_get_with_view(uuid, tenant.as_deref(), &view)
+        .await;
     let mem = match fetched {
         Ok(Some(m)) => m,
         Ok(None) => {
@@ -730,16 +843,22 @@ pub async fn memory_history(
     };
 
     match mem.subject.clone() {
-        Some(subject) => match engine.memory_history(&mem.scope, &subject).await {
-            Ok(history) => api_ok(serde_json::json!({
-                "subject": subject,
-                "history": history,
-                "count": history.len(),
-            })),
+        Some(subject) => match engine
+            .memory_history_with_view(&mem.scope, &subject, &view)
+            .await
+        {
+            Ok(mut history) => {
+                scrub_memories(&view, &mut history);
+                api_ok(serde_json::json!({
+                    "subject": subject,
+                    "history": history,
+                    "count": history.len(),
+                }))
+            }
             Err(e) => memory_error(e),
         },
         // No subject → no supersession chain; the memory is its own history.
-        None => api_ok(serde_json::json!({ "history": [mem], "count": 1 })),
+        None => api_ok(serde_json::json!({ "history": [echo_memory(&view, mem)], "count": 1 })),
     }
 }
 
@@ -751,6 +870,7 @@ pub async fn memory_provenance(
     State(engine): State<Arc<EcphoriaEngine>>,
     auth: Option<Extension<crate::auth::middleware::AuthContext>>,
     tenant_header: Option<Extension<TenantHeader>>,
+    principals: PrincipalsHeader,
     Path(id): Path<String>,
 ) -> Response {
     metrics::counter!("ecphoria_rest_requests_total", "endpoint" => "memory_provenance")
@@ -766,14 +886,25 @@ pub async fn memory_provenance(
         }
     };
     let tenant = effective_tenant(&auth, &tenant_header);
-    match engine.memory_provenance(uuid, tenant.as_deref()).await {
-        Ok(Some(prov)) => api_ok(serde_json::json!({
-            "memory": prov.memory,
-            "source_events": prov.source_events,
-            "source_event_count": prov.source_events.len(),
-            "history": prov.history,
-            "history_count": prov.history.len(),
-        })),
+    let view = match view_for_memory(&engine, &auth, tenant.as_deref(), uuid, &principals).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match engine
+        .memory_provenance_with_view(uuid, tenant.as_deref(), &view)
+        .await
+    {
+        Ok(Some(mut prov)) => {
+            scrub_memory(&view, &mut prov.memory);
+            scrub_memories(&view, &mut prov.history);
+            api_ok(serde_json::json!({
+                "memory": prov.memory,
+                "source_events": prov.source_events,
+                "source_event_count": prov.source_events.len(),
+                "history": prov.history,
+                "history_count": prov.history.len(),
+            }))
+        }
         Ok(None) => api_error(
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
@@ -795,6 +926,7 @@ pub async fn memory_feedback(
     cluster: Option<
         Extension<std::sync::Arc<tokio::sync::RwLock<ecphoria_cluster::ClusterCoordinator>>>,
     >,
+    principals: PrincipalsHeader,
     Path(id): Path<String>,
     Json(req): Json<MemoryFeedbackRequest>,
 ) -> Response {
@@ -820,6 +952,10 @@ pub async fn memory_feedback(
         }
     };
     let tenant = effective_tenant(&auth, &tenant_header);
+    let view = match view_for_memory(&engine, &auth, tenant.as_deref(), uuid, &principals).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
 
     let (memory, action) = match engine
         .memory_feedback_plan(uuid, tenant.as_deref(), verdict)
@@ -847,13 +983,17 @@ pub async fn memory_feedback(
             }
         };
         return match coord.read().await.client_write(ar).await {
-            Ok(_) => api_ok(serde_json::json!({ "verdict": req.verdict, "memory": memory })),
+            Ok(_) => api_ok(
+                serde_json::json!({ "verdict": req.verdict, "memory": echo_memory(&view, memory) }),
+            ),
             Err(e) => cluster_write_error(e),
         };
     }
 
     match engine.memory_feedback_apply(action).await {
-        Ok(()) => api_ok(serde_json::json!({ "verdict": req.verdict, "memory": memory })),
+        Ok(()) => api_ok(
+            serde_json::json!({ "verdict": req.verdict, "memory": echo_memory(&view, memory) }),
+        ),
         Err(e) => memory_error(e),
     }
 }
@@ -866,6 +1006,7 @@ pub async fn memory_contradictions(
     State(engine): State<Arc<EcphoriaEngine>>,
     auth: Option<Extension<crate::auth::middleware::AuthContext>>,
     tenant_header: Option<Extension<TenantHeader>>,
+    principals: PrincipalsHeader,
     axum::extract::Query(q): axum::extract::Query<ContradictionsQuery>,
 ) -> Response {
     metrics::counter!("ecphoria_rest_requests_total", "endpoint" => "memory_contradictions")
@@ -878,8 +1019,15 @@ pub async fn memory_contradictions(
         q.agent_id.as_deref(),
         q.session_id.as_deref(),
     );
-    match engine.memory_contradictions(&scope).await {
-        Ok(groups) => {
+    let view = match view_of(&engine, &auth, &scope.tenant_id, &principals, None) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match engine.memory_contradictions_with_view(&scope, &view).await {
+        Ok(mut groups) => {
+            for g in &mut groups {
+                scrub_memories(&view, &mut g.memories);
+            }
             api_ok(serde_json::json!({ "contradictions": groups, "count": groups.len() }))
         }
         Err(e) => memory_error(e),
@@ -1230,6 +1378,7 @@ pub async fn memory_link(
 pub async fn memory_edges(
     State(engine): State<Arc<EcphoriaEngine>>,
     auth: Option<Extension<crate::auth::middleware::AuthContext>>,
+    principals: PrincipalsHeader,
     axum::extract::Query(params): axum::extract::Query<MemoryEdgesQuery>,
 ) -> Response {
     metrics::counter!("ecphoria_rest_requests_total", "endpoint" => "memory_edges").increment(1);
@@ -1237,8 +1386,12 @@ pub async fn memory_edges(
         .as_ref()
         .and_then(|Extension(c)| c.tenant_id.clone())
         .unwrap_or_else(|| "default".into());
+    let view = match view_of(&engine, &auth, &tenant, &principals, None) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     match engine
-        .memory_edges(&tenant, params.limit.unwrap_or(10_000))
+        .memory_edges_with_view(&tenant, params.limit.unwrap_or(10_000), &view)
         .await
     {
         Ok(edges) => api_ok(serde_json::json!({ "edges": edges, "count": edges.len() })),
@@ -1257,6 +1410,7 @@ pub async fn memory_propose(
     State(engine): State<Arc<EcphoriaEngine>>,
     auth: Option<Extension<crate::auth::middleware::AuthContext>>,
     tenant_header: Option<Extension<TenantHeader>>,
+    principals: PrincipalsHeader,
     Json(req): Json<MemoryAddRequest>,
 ) -> Response {
     metrics::counter!("ecphoria_rest_requests_total", "endpoint" => "memory_propose").increment(1);
@@ -1289,11 +1443,15 @@ pub async fn memory_propose(
         acl: None,
         facets: Default::default(),
     };
+    let view = match view_of(&engine, &auth, &input.scope.tenant_id, &principals, None) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     match engine.memory_propose(input).await {
         Ok(memory) => api_ok(serde_json::json!({
             "id": memory.id,
             "status": "pending",
-            "memory": memory,
+            "memory": echo_memory(&view, memory),
         })),
         Err(e) => memory_error(e),
     }
@@ -1304,6 +1462,7 @@ pub async fn pending_list(
     State(engine): State<Arc<EcphoriaEngine>>,
     auth: Option<Extension<crate::auth::middleware::AuthContext>>,
     tenant_header: Option<Extension<TenantHeader>>,
+    principals: PrincipalsHeader,
     axum::extract::Query(params): axum::extract::Query<PendingListParams>,
 ) -> Response {
     metrics::counter!("ecphoria_rest_requests_total", "endpoint" => "pending_list").increment(1);
@@ -1316,8 +1475,18 @@ pub async fn pending_list(
         params.agent_id.as_deref(),
         params.session_id.as_deref(),
     );
-    match engine.memory_pending(&scope, params.limit).await {
-        Ok(items) => api_ok(serde_json::json!({ "items": items, "count": items.len() })),
+    let view = match view_of(&engine, &auth, &scope.tenant_id, &principals, None) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match engine
+        .memory_pending_with_view(&scope, params.limit, &view)
+        .await
+    {
+        Ok(mut items) => {
+            scrub_memories(&view, &mut items);
+            api_ok(serde_json::json!({ "items": items, "count": items.len() }))
+        }
         Err(e) => memory_error(e),
     }
 }
@@ -1327,6 +1496,7 @@ pub async fn pending_accept(
     State(engine): State<Arc<EcphoriaEngine>>,
     auth: Option<Extension<crate::auth::middleware::AuthContext>>,
     tenant_header: Option<Extension<TenantHeader>>,
+    principals: PrincipalsHeader,
     Path(id): Path<String>,
 ) -> Response {
     metrics::counter!("ecphoria_rest_requests_total", "endpoint" => "pending_accept").increment(1);
@@ -1334,8 +1504,14 @@ pub async fn pending_accept(
         Ok(pair) => pair,
         Err(response) => return *response,
     };
+    let view = match view_of(&engine, &auth, &tenant, &principals, None) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     match engine.memory_accept(uuid, &tenant).await {
-        Ok(Some(added)) => api_ok(serde_json::json!({ "accepted": true, "memory": added.memory })),
+        Ok(Some(added)) => api_ok(
+            serde_json::json!({ "accepted": true, "memory": echo_memory(&view, added.memory) }),
+        ),
         Ok(None) => api_error(
             StatusCode::NOT_FOUND,
             "NOT_PENDING",
@@ -1395,6 +1571,7 @@ pub async fn memory_upsert_by_external_id(
     State(engine): State<Arc<EcphoriaEngine>>,
     auth: Option<Extension<crate::auth::middleware::AuthContext>>,
     tenant_header: Option<Extension<TenantHeader>>,
+    principals: PrincipalsHeader,
     Json(req): Json<MemoryExternalUpsertRequest>,
 ) -> Response {
     metrics::counter!("ecphoria_rest_requests_total", "endpoint" => "memory_upsert_external")
@@ -1448,11 +1625,15 @@ pub async fn memory_upsert_by_external_id(
         acl: None,
         facets: Default::default(),
     };
+    let view = match view_of(&engine, &auth, &input.scope.tenant_id, &principals, None) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     match engine.memory_add(input).await {
         Ok(added) => api_ok(serde_json::json!({
             "id": added.memory.id,
             "outcome": added.outcome,
-            "memory": added.memory,
+            "memory": echo_memory(&view, added.memory),
         })),
         Err(e) => memory_error(e),
     }
@@ -1472,6 +1653,7 @@ pub async fn context_pack(
     State(engine): State<Arc<EcphoriaEngine>>,
     auth: Option<Extension<crate::auth::middleware::AuthContext>>,
     tenant_header: Option<Extension<TenantHeader>>,
+    principals: PrincipalsHeader,
     Json(req): Json<ContextPackRequest>,
 ) -> Response {
     metrics::counter!("ecphoria_rest_requests_total", "endpoint" => "context_pack").increment(1);
@@ -1491,13 +1673,28 @@ pub async fn context_pack(
         req.agent_id.as_deref(),
         req.session_id.as_deref(),
     );
+    let view = match view_of(
+        &engine,
+        &auth,
+        &scope.tenant_id,
+        &principals,
+        req.principals.as_deref(),
+    ) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let filter = SearchFilter {
+        project: req.project.clone(),
+        ..Default::default()
+    };
     let hits = match engine
-        .memory_search_filtered(
+        .memory_search_with_view(
             &req.query,
             &scope,
             req.k.clamp(1, 200),
-            req.project.as_deref(),
+            &filter,
             None,
+            &view,
         )
         .await
     {

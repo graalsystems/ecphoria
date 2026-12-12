@@ -4,8 +4,13 @@ use std::sync::Arc;
 
 use tonic::{Request, Response, Status};
 
+use ecphoria_core::memory::acl::{AclView, SearchFilter};
 use ecphoria_core::EcphoriaEngine;
 
+use crate::auth::middleware::AuthContext;
+use crate::auth::principals::{
+    resolve_view, resolve_view_for_memory, scrub_hits, scrub_memories, sql_view, PRINCIPALS_HEADER,
+};
 use crate::grpc::proto;
 use crate::grpc::proto::ecphoria_server::Ecphoria;
 
@@ -65,13 +70,43 @@ impl EcphoriaGrpcService {
         self.resolve(req, true).await
     }
 
+    /// Resolve the caller (tenant, credential, asserted principals) of a **read** RPC. Every RPC
+    /// that returns memories goes through this so its [`AclView`] comes from the one rule.
+    #[allow(clippy::result_large_err)] // `Status` vient de tonic, pas de nous
+    async fn caller_of<T>(&self, req: &Request<T>) -> Result<GrpcCaller, Status> {
+        self.caller_with(req, false).await
+    }
+
+    #[allow(clippy::result_large_err)] // `Status` vient de tonic, pas de nous
+    async fn caller_with<T>(&self, req: &Request<T>, write: bool) -> Result<GrpcCaller, Status> {
+        let (tenant, auth) = self.resolve_ctx(req, write).await?;
+        let principals = req
+            .metadata()
+            .get(PRINCIPALS_HEADER)
+            .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
+        Ok(GrpcCaller {
+            tenant,
+            auth,
+            principals,
+        })
+    }
+
+    #[allow(clippy::result_large_err)] // `Status` vient de tonic, pas de nous
+    async fn resolve<T>(&self, req: &Request<T>, write: bool) -> Result<Option<String>, Status> {
+        Ok(self.resolve_ctx(req, write).await?.0)
+    }
+
     /// Resolve the caller's tenant from `authorization: Bearer <jwt>`; when `write`, require a role
     /// permitted to write; enforce shard ownership. Auth disabled → `None` (no scoping, dev mode);
     /// a missing/invalid token is rejected.
     #[allow(clippy::result_large_err)] // `Status` vient de tonic, pas de nous
-    async fn resolve<T>(&self, req: &Request<T>, write: bool) -> Result<Option<String>, Status> {
+    async fn resolve_ctx<T>(
+        &self,
+        req: &Request<T>,
+        write: bool,
+    ) -> Result<(Option<String>, Option<AuthContext>), Status> {
         let Some(state) = &self.auth else {
-            return Ok(None);
+            return Ok((None, None));
         };
         let token = req
             .metadata()
@@ -93,7 +128,49 @@ impl EcphoriaGrpcService {
             )));
         }
         self.check_shard(&ctx.tenant_id)?;
-        Ok(ctx.tenant_id)
+        Ok((ctx.tenant_id.clone(), Some(ctx)))
+    }
+}
+
+/// Who is calling a gRPC read RPC.
+struct GrpcCaller {
+    tenant: Option<String>,
+    auth: Option<AuthContext>,
+    /// The raw `x-ecphoria-principals` metadata entry.
+    principals: Option<String>,
+}
+
+impl GrpcCaller {
+    /// The caller's [`AclView`] over `tenant` (see [`resolve_view`]); gRPC has no body field for
+    /// principals, so the metadata entry is the only way to assert them.
+    #[allow(clippy::result_large_err)] // `Status` vient de tonic, pas de nous
+    fn view(&self, engine: &EcphoriaEngine, tenant: &str) -> Result<AclView, Status> {
+        resolve_view(
+            engine,
+            self.auth.as_ref(),
+            tenant,
+            self.principals.as_deref(),
+            None,
+        )
+        .map_err(|e| Status::permission_denied(e.to_string()))
+    }
+
+    #[allow(clippy::result_large_err)] // `Status` vient de tonic, pas de nous
+    async fn view_for_id(
+        &self,
+        engine: &EcphoriaEngine,
+        id: uuid::Uuid,
+    ) -> Result<AclView, Status> {
+        resolve_view_for_memory(
+            engine,
+            self.auth.as_ref(),
+            self.tenant.as_deref(),
+            id,
+            self.principals.as_deref(),
+            None,
+        )
+        .await
+        .map_err(|e| Status::permission_denied(e.to_string()))
     }
 }
 
@@ -103,11 +180,18 @@ impl Ecphoria for EcphoriaGrpcService {
         &self,
         request: Request<proto::QueryRequest>,
     ) -> Result<Response<proto::QueryResponse>, Status> {
-        let tenant = self.tenant_from(&request).await?;
+        let caller = self.caller_of(&request).await?;
+        let tenant = caller.tenant.clone();
         let req = request.into_inner();
+        // SQL cannot assert principals: a non-admin reads rows without an ACL.
+        let view = sql_view(caller.auth.as_ref());
         let result = match tenant {
-            Some(t) => self.engine.query_sql_for_tenant(&req.sql, &t).await,
-            None => self.engine.query_sql(&req.sql).await,
+            Some(t) => {
+                self.engine
+                    .query_sql_for_tenant_with_view(&req.sql, &t, &view)
+                    .await
+            }
+            None => self.engine.query_sql_with_view(&req.sql, &view).await,
         };
         match result {
             Ok(rows) => {
@@ -279,7 +363,8 @@ impl Ecphoria for EcphoriaGrpcService {
         &self,
         request: Request<proto::AddMemoryRequest>,
     ) -> Result<Response<prost_types::Struct>, Status> {
-        let tenant = self.tenant_from_write(&request).await?;
+        let caller = self.caller_with(&request, true).await?;
+        let tenant = caller.tenant.clone();
         let req = request.into_inner();
         let input = ecphoria_core::memory::cognition::MemoryInput {
             scope: scope_from(req.scope, &tenant),
@@ -294,12 +379,14 @@ impl Ecphoria for EcphoriaGrpcService {
             acl: None,
             facets: Default::default(),
         };
+        // A write that merges into a row the caller cannot read must not hand that row back.
+        let view = caller.view(&self.engine, &input.scope.tenant_id)?;
         let added = self
             .engine
             .memory_add(input)
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
-        let v = serde_json::to_value(added).unwrap_or_default();
+        let v = crate::rest::handlers::echo_added(&view, added);
         Ok(Response::new(super::convert::json_to_struct(v)))
     }
 
@@ -307,15 +394,17 @@ impl Ecphoria for EcphoriaGrpcService {
         &self,
         request: Request<proto::SearchMemoryRequest>,
     ) -> Result<Response<proto::MemoryHits>, Status> {
-        let tenant = self.tenant_from(&request).await?;
+        let caller = self.caller_of(&request).await?;
         let req = request.into_inner();
-        let scope = scope_from(req.scope, &tenant);
+        let scope = scope_from(req.scope, &caller.tenant);
+        let view = caller.view(&self.engine, &scope.tenant_id)?;
         let k = if req.k == 0 { 5 } else { req.k as usize };
-        let hits = self
+        let mut hits = self
             .engine
-            .memory_search(&req.query, &scope, k)
+            .memory_search_with_view(&req.query, &scope, k, &SearchFilter::default(), None, &view)
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
+        scrub_hits(&view, &mut hits);
         let hits = hits
             .into_iter()
             .map(|h| super::convert::json_to_struct(serde_json::to_value(h).unwrap_or_default()))
@@ -327,9 +416,10 @@ impl Ecphoria for EcphoriaGrpcService {
         &self,
         request: Request<proto::GetMemoriesRequest>,
     ) -> Result<Response<proto::MemoryList>, Status> {
-        let tenant = self.tenant_from(&request).await?;
+        let caller = self.caller_of(&request).await?;
         let req = request.into_inner();
-        let scope = scope_from(req.scope, &tenant);
+        let scope = scope_from(req.scope, &caller.tenant);
+        let view = caller.view(&self.engine, &scope.tenant_id)?;
         let limit = if req.limit == 0 {
             50
         } else {
@@ -345,11 +435,12 @@ impl Ecphoria for EcphoriaGrpcService {
                 _ => None,
             },
         };
-        let mems = self
+        let mut mems = self
             .engine
-            .memory_list(&scope, limit, req.offset as usize, &filter)
+            .memory_list_with_view(&scope, limit, req.offset as usize, &filter, &view)
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
+        scrub_memories(&view, &mut mems);
         let memories = mems
             .into_iter()
             .map(|m| super::convert::json_to_struct(serde_json::to_value(m).unwrap_or_default()))
@@ -361,10 +452,13 @@ impl Ecphoria for EcphoriaGrpcService {
         &self,
         request: Request<proto::UpdateMemoryRequest>,
     ) -> Result<Response<prost_types::Struct>, Status> {
-        let tenant = self.tenant_from_write(&request).await?;
+        let caller = self.caller_with(&request, true).await?;
+        let tenant = caller.tenant.clone();
         let req = request.into_inner();
         let id = uuid::Uuid::parse_str(&req.id)
             .map_err(|_| Status::invalid_argument("invalid memory id"))?;
+        // A writer may correct a row it cannot read; it just gets no content back.
+        let view = caller.view_for_id(&self.engine, id).await?;
         let patch = ecphoria_core::memory::cognition::MemoryPatch {
             content: req.content,
             importance: req.importance,
@@ -382,7 +476,7 @@ impl Ecphoria for EcphoriaGrpcService {
             .await
             .map_err(|e| Status::internal(e.to_string()))?
             .ok_or_else(|| Status::not_found("memory not found"))?;
-        let v = serde_json::to_value(updated).unwrap_or_default();
+        let v = crate::rest::handlers::echo_memory(&view, updated);
         Ok(Response::new(super::convert::json_to_struct(v)))
     }
 
@@ -390,10 +484,11 @@ impl Ecphoria for EcphoriaGrpcService {
         &self,
         request: Request<proto::MemoryScopesRequest>,
     ) -> Result<Response<proto::StructList>, Status> {
-        let tenant = self.tenant_from(&request).await?;
+        let caller = self.caller_of(&request).await?;
+        let view = caller.view(&self.engine, caller.tenant.as_deref().unwrap_or("default"))?;
         let items = self
             .engine
-            .memory_scopes(tenant.as_deref())
+            .memory_scopes_with_view(caller.tenant.as_deref(), &view)
             .await
             .map_err(|e| Status::internal(e.to_string()))?
             .into_iter()
@@ -509,10 +604,14 @@ impl Ecphoria for EcphoriaGrpcService {
             .tenant_from(&request)
             .await?
             .unwrap_or_else(|| "default".into());
+        let view = self
+            .caller_of(&request)
+            .await?
+            .view(&self.engine, &tenant)?;
         let req = request.into_inner();
         let mut nodes = self
             .engine
-            .graph_centrality(&tenant, parse_as_of_opt(req.as_of.as_deref()))
+            .graph_centrality_with_view(&tenant, parse_as_of_opt(req.as_of.as_deref()), &view)
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
         if req.limit > 0 {
@@ -533,14 +632,19 @@ impl Ecphoria for EcphoriaGrpcService {
             .tenant_from(&request)
             .await?
             .unwrap_or_else(|| "default".into());
+        let view = self
+            .caller_of(&request)
+            .await?
+            .view(&self.engine, &tenant)?;
         let req = request.into_inner();
         let path = self
             .engine
-            .graph_path(
+            .graph_path_with_view(
                 &tenant,
                 &req.src,
                 &req.dst,
                 parse_as_of_opt(req.as_of.as_deref()),
+                &view,
             )
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
@@ -559,10 +663,14 @@ impl Ecphoria for EcphoriaGrpcService {
             .tenant_from(&request)
             .await?
             .unwrap_or_else(|| "default".into());
+        let view = self
+            .caller_of(&request)
+            .await?
+            .view(&self.engine, &tenant)?;
         let req = request.into_inner();
         let communities = self
             .engine
-            .graph_communities(&tenant, parse_as_of_opt(req.as_of.as_deref()))
+            .graph_communities_with_view(&tenant, parse_as_of_opt(req.as_of.as_deref()), &view)
             .await
             .map_err(|e| Status::internal(e.to_string()))?
             .into_iter()
@@ -575,16 +683,19 @@ impl Ecphoria for EcphoriaGrpcService {
         &self,
         request: Request<proto::MemoryProvenanceRequest>,
     ) -> Result<Response<prost_types::Struct>, Status> {
-        let tenant = self.tenant_from(&request).await?;
+        let caller = self.caller_of(&request).await?;
         let req = request.into_inner();
         let id = uuid::Uuid::parse_str(&req.id)
             .map_err(|_| Status::invalid_argument("invalid memory id"))?;
-        let prov = self
+        let view = caller.view_for_id(&self.engine, id).await?;
+        let mut prov = self
             .engine
-            .memory_provenance(id, tenant.as_deref())
+            .memory_provenance_with_view(id, caller.tenant.as_deref(), &view)
             .await
             .map_err(|e| Status::internal(e.to_string()))?
             .ok_or_else(|| Status::not_found("memory not found"))?;
+        crate::auth::principals::scrub_memory(&view, &mut prov.memory);
+        scrub_memories(&view, &mut prov.history);
         let v = serde_json::to_value(prov).unwrap_or_default();
         Ok(Response::new(super::convert::json_to_struct(v)))
     }

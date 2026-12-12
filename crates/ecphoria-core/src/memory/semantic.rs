@@ -5,7 +5,147 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use uuid::Uuid;
+
+use super::acl::{AclView, SearchFilter};
+
+/// What the vector predicate needs to decide about an entry **without a DuckDB round trip**: the
+/// ACL set id and the interned facets that [`SearchFilter`] can constrain.
+///
+/// Strings are `Arc<str>` interned per [`ScopedVectorIndex`] (a corpus has a handful of distinct
+/// projects / sources / containers / languages, and ten-odd sections share each document path),
+/// so an entry costs pointers, not copies.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EntryAttrs {
+    /// `memories.acl_set`: `None` = unrestricted.
+    pub acl_set: Option<i64>,
+    pub project: Option<Arc<str>>,
+    pub source: Option<Arc<str>>,
+    pub container: Option<Arc<str>>,
+    pub lang: Option<Arc<str>>,
+    /// `doc_modified` as microseconds since the epoch.
+    pub modified_micros: Option<i64>,
+    /// Document path: the subject before the first `#`.
+    pub path: Option<Arc<str>>,
+}
+
+impl EntryAttrs {
+    /// Attributes of a memory (its hydrated `acl` is turned back into the content-addressed id).
+    pub fn from_memory(m: &super::cognition::Memory) -> Self {
+        Self {
+            acl_set: m.acl.as_ref().map(|a| super::acl::acl_set_id(a)),
+            project: m.project.as_deref().map(Arc::from),
+            source: m.facets.source.as_deref().map(Arc::from),
+            container: m.facets.container.as_deref().map(Arc::from),
+            lang: m.facets.lang.as_deref().map(Arc::from),
+            modified_micros: m.facets.modified_at.map(|t| t.timestamp_micros()),
+            path: m
+                .subject
+                .as_deref()
+                .map(|s| Arc::from(s.split('#').next().unwrap_or(s))),
+        }
+    }
+
+    fn interned(self, interner: &Interner) -> Self {
+        Self {
+            acl_set: self.acl_set,
+            project: self.project.map(|s| interner.intern(&s)),
+            source: self.source.map(|s| interner.intern(&s)),
+            container: self.container.map(|s| interner.intern(&s)),
+            lang: self.lang.map(|s| interner.intern(&s)),
+            modified_micros: self.modified_micros,
+            path: self.path.map(|s| interner.intern(&s)),
+        }
+    }
+}
+
+/// A tiny string interner (`Arc<str>` de-duplication).
+#[derive(Debug, Default)]
+struct Interner {
+    pool: DashMap<Arc<str>, ()>,
+}
+
+impl Interner {
+    fn intern(&self, s: &str) -> Arc<str> {
+        if let Some(e) = self.pool.get(s) {
+            return e.key().clone();
+        }
+        let a: Arc<str> = Arc::from(s);
+        self.pool.insert(a.clone(), ());
+        a
+    }
+}
+
+/// The predicate of a filtered k-NN: an ACL view plus facet/project constraints.
+#[derive(Debug, Clone, Copy)]
+pub struct VectorFilter<'a> {
+    pub view: &'a AclView,
+    pub filter: &'a SearchFilter,
+}
+
+impl<'a> VectorFilter<'a> {
+    pub fn new(view: &'a AclView, filter: &'a SearchFilter) -> Self {
+        Self { view, filter }
+    }
+
+    /// No constraint at all: the plain (unfiltered) search is exact for this.
+    pub fn is_trivial(&self) -> bool {
+        self.view.is_bypass() && self.filter.is_empty()
+    }
+
+    /// Does an entry with these attributes pass? Same semantics as
+    /// [`SearchFilter::matches_facets`] (a constraint on an absent facet fails).
+    pub fn matches(&self, a: &EntryAttrs) -> bool {
+        if !self.view.permits(a.acl_set) {
+            return false;
+        }
+        let f = self.filter;
+        if let Some(p) = &f.project {
+            if a.project.as_deref() != Some(p.as_str()) {
+                return false;
+            }
+        }
+        let one_of = |wanted: &[String], have: &Option<Arc<str>>| {
+            wanted.is_empty()
+                || have
+                    .as_deref()
+                    .is_some_and(|h| wanted.iter().any(|w| w == h))
+        };
+        if !one_of(&f.sources, &a.source)
+            || !one_of(&f.containers, &a.container)
+            || !one_of(&f.langs, &a.lang)
+        {
+            return false;
+        }
+        if let Some(after) = f.modified_after {
+            if !a
+                .modified_micros
+                .is_some_and(|m| m >= after.timestamp_micros())
+            {
+                return false;
+            }
+        }
+        if let Some(before) = f.modified_before {
+            if !a
+                .modified_micros
+                .is_some_and(|m| m < before.timestamp_micros())
+            {
+                return false;
+            }
+        }
+        if let Some(prefix) = &f.path_prefix {
+            if !a
+                .path
+                .as_deref()
+                .is_some_and(|p| p.starts_with(prefix.as_str()))
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
 
 /// A semantic memory entry with vector embedding and metadata (used for upsert).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +181,10 @@ pub struct SemanticStore {
     entries: DashMap<u64, EntryMetadata>,
     /// Maps UUID → USearch u64 key
     uuid_to_key: DashMap<Uuid, u64>,
+    /// Filter attributes per key (ACL set + facets), consulted by the filtered k-NN predicate.
+    /// Written **before** the vector is added to the HNSW graph, so a concurrent search can never
+    /// reach a key whose attributes are not yet known (it would otherwise read as unrestricted).
+    attrs: DashMap<u64, EntryAttrs>,
     /// Auto-incrementing key counter
     next_key: AtomicU64,
     dimension: usize,
@@ -79,6 +223,7 @@ impl SemanticStore {
             index: Mutex::new(index),
             entries: DashMap::new(),
             uuid_to_key: DashMap::new(),
+            attrs: DashMap::new(),
             next_key: AtomicU64::new(1),
             dimension,
         })
@@ -118,6 +263,15 @@ impl SemanticStore {
 
     /// Upsert an entry into the semantic store.
     pub async fn upsert(&self, entry: &SemanticEntry) -> crate::Result<()> {
+        self.upsert_with_attrs(entry, EntryAttrs::default()).await
+    }
+
+    /// Upsert an entry together with the attributes the filtered search needs.
+    pub async fn upsert_with_attrs(
+        &self,
+        entry: &SemanticEntry,
+        attrs: EntryAttrs,
+    ) -> crate::Result<()> {
         if entry.embedding.len() != self.dimension {
             return Err(crate::Error::Storage(format!(
                 "embedding dimension mismatch: expected {}, got {}",
@@ -131,26 +285,15 @@ impl SemanticStore {
             let index = self.index.lock();
             let _ = index.remove(old_key);
             self.entries.remove(&old_key);
+            self.attrs.remove(&old_key);
         }
 
         // Assign new key
         let key = self.next_key.fetch_add(1, Ordering::Relaxed);
 
-        // Add to USearch index
-        {
-            let index = self.index.lock();
-            // Ensure capacity
-            if index.size() >= index.capacity() {
-                index
-                    .reserve(index.capacity() * 2 + 1024)
-                    .map_err(|e| crate::Error::Storage(format!("reserve failed: {e}")))?;
-            }
-            index
-                .add(key, &entry.embedding)
-                .map_err(|e| crate::Error::Storage(format!("add to index failed: {e}")))?;
-        }
-
-        // Store metadata only (embedding lives in USearch only)
+        // Attributes and metadata first: once the vector is in the graph a concurrent filtered
+        // search may reach this key, and a missing attribute row must not read as "unrestricted".
+        self.attrs.insert(key, attrs);
         self.entries.insert(
             key,
             EntryMetadata {
@@ -159,9 +302,44 @@ impl SemanticStore {
                 metadata: entry.metadata.clone(),
             },
         );
+
+        // Add to USearch index
+        let added = {
+            let index = self.index.lock();
+            // Ensure capacity
+            let reserve = if index.size() >= index.capacity() {
+                index
+                    .reserve(index.capacity() * 2 + 1024)
+                    .map_err(|e| crate::Error::Storage(format!("reserve failed: {e}")))
+            } else {
+                Ok(())
+            };
+            reserve.and_then(|()| {
+                index
+                    .add(key, &entry.embedding)
+                    .map_err(|e| crate::Error::Storage(format!("add to index failed: {e}")))
+            })
+        };
+        if let Err(e) = added {
+            self.attrs.remove(&key);
+            self.entries.remove(&key);
+            return Err(e);
+        }
         self.uuid_to_key.insert(entry.id, key);
 
         Ok(())
+    }
+
+    /// Replace the filter attributes of an entry in place (an ACL or facet change that does not
+    /// touch the vector). Returns whether the entry exists.
+    pub fn set_attrs(&self, id: Uuid, attrs: EntryAttrs) -> bool {
+        match self.uuid_to_key.get(&id) {
+            Some(k) => {
+                self.attrs.insert(*k.value(), attrs);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Search for the k nearest neighbors to the given vector.
@@ -198,6 +376,51 @@ impl SemanticStore {
             }
         }
 
+        Ok(results)
+    }
+
+    /// k-NN restricted by a [`VectorFilter`], **inside** the HNSW traversal.
+    ///
+    /// Uses usearch's `filtered_search`: the predicate runs on every candidate the graph walk
+    /// visits and only accepted ones count toward `k`, so `k` permitted neighbours come back even
+    /// when 1 % of the index is permitted — a post-filter over a fixed top-k loses them.
+    /// A key whose attributes are unknown is rejected (fail closed).
+    pub async fn search_with_filter(
+        &self,
+        vector: &[f32],
+        k: usize,
+        vf: &VectorFilter<'_>,
+    ) -> crate::Result<Vec<SearchResult>> {
+        if vf.is_trivial() {
+            return self.search(vector, k).await;
+        }
+        if k == 0 || self.entries.is_empty() {
+            return Ok(vec![]);
+        }
+        if vector.len() != self.dimension {
+            return Err(crate::Error::Query(format!(
+                "query dimension mismatch: expected {}, got {}",
+                self.dimension,
+                vector.len()
+            )));
+        }
+        let matches = {
+            let index = self.index.lock();
+            index
+                .filtered_search(vector, k, |key| {
+                    self.attrs.get(&key).is_some_and(|a| vf.matches(a.value()))
+                })
+                .map_err(|e| crate::Error::Query(format!("filtered search failed: {e}")))?
+        };
+        let mut results = Vec::with_capacity(matches.keys.len());
+        for (key, distance) in matches.keys.iter().zip(matches.distances.iter()) {
+            if let Some(entry) = self.entries.get(key) {
+                results.push(SearchResult {
+                    entry: entry.value().clone(),
+                    score: 1.0 - distance,
+                });
+            }
+        }
         Ok(results)
     }
 
@@ -261,6 +484,7 @@ impl SemanticStore {
             let index = self.index.lock();
             let _ = index.remove(key);
             self.entries.remove(&key);
+            self.attrs.remove(&key);
         }
         Ok(())
     }
@@ -362,6 +586,7 @@ impl SemanticStore {
             index: Mutex::new(index),
             entries,
             uuid_to_key,
+            attrs: DashMap::new(),
             next_key: AtomicU64::new(meta.next_key),
             dimension: meta.dimension,
         })
@@ -407,6 +632,7 @@ impl SemanticStore {
             self.entries.insert(k, v);
         }
         self.uuid_to_key.clear();
+        self.attrs.clear();
         for (k, v) in meta.uuid_to_key {
             self.uuid_to_key.insert(k, v);
         }
@@ -518,6 +744,8 @@ pub struct ScopedVectorIndex {
     /// id → partition key, so `delete(id)` can route without the caller knowing the scope, and a
     /// re-scoped upsert can evict the stale copy from its old partition.
     id_partition: DashMap<Uuid, String>,
+    /// Shared by every partition's attribute rows.
+    interner: Interner,
 }
 
 impl std::fmt::Debug for ScopedVectorIndex {
@@ -537,6 +765,7 @@ impl ScopedVectorIndex {
             dimension,
             partitions: DashMap::new(),
             id_partition: DashMap::new(),
+            interner: Interner::default(),
         }
     }
 
@@ -555,6 +784,18 @@ impl ScopedVectorIndex {
     /// Upsert `entry` into partition `key`. If the id previously lived in another partition (its
     /// scope changed), it is removed from the old partition first so it can't be found there.
     pub async fn upsert(&self, key: &str, entry: &SemanticEntry) -> crate::Result<()> {
+        self.upsert_with_attrs(key, entry, EntryAttrs::default())
+            .await
+    }
+
+    /// [`Self::upsert`] carrying the ACL set and facets the filtered search predicate reads.
+    pub async fn upsert_with_attrs(
+        &self,
+        key: &str,
+        entry: &SemanticEntry,
+        attrs: EntryAttrs,
+    ) -> crate::Result<()> {
+        let attrs = attrs.interned(&self.interner);
         if let Some(prev) = self.id_partition.get(&entry.id) {
             if prev.value() != key {
                 if let Some(store) = self.partitions.get(prev.value()) {
@@ -562,9 +803,35 @@ impl ScopedVectorIndex {
                 }
             }
         }
-        self.partition(key).upsert(entry).await?;
+        self.partition(key).upsert_with_attrs(entry, attrs).await?;
         self.id_partition.insert(entry.id, key.to_string());
         Ok(())
+    }
+
+    /// Change an entry's filter attributes without touching its vector (ACL / facet update).
+    /// Returns whether the entry is indexed.
+    pub fn update_attrs(&self, id: Uuid, attrs: EntryAttrs) -> bool {
+        let attrs = attrs.interned(&self.interner);
+        let Some(key) = self.id_partition.get(&id).map(|k| k.value().clone()) else {
+            return false;
+        };
+        self.partitions
+            .get(&key)
+            .is_some_and(|store| store.set_attrs(id, attrs))
+    }
+
+    /// Filtered k-NN within a partition (see [`SemanticStore::search_with_filter`]).
+    pub async fn search_with_filter(
+        &self,
+        key: &str,
+        vector: &[f32],
+        k: usize,
+        vf: &VectorFilter<'_>,
+    ) -> crate::Result<Vec<SearchResult>> {
+        match self.partitions.get(key) {
+            Some(store) => store.search_with_filter(vector, k, vf).await,
+            None => Ok(vec![]),
+        }
     }
 
     /// k-NN search within a single partition. Empty when the partition has no entries yet.
@@ -882,5 +1149,218 @@ mod tests {
         // Delete-by-id routes to the current partition.
         idx.delete(id).await.unwrap();
         assert!(idx.is_empty());
+    }
+
+    /// Deterministic pseudo-random unit-ish vectors (no `rand` dependency in this crate's tests).
+    fn lcg_vectors(n: usize, dim: usize, seed: u64) -> Vec<Vec<f32>> {
+        let mut state = seed;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+        };
+        (0..n).map(|_| (0..dim).map(|_| next()).collect()).collect()
+    }
+
+    fn cosine(a: &[f32], b: &[f32]) -> f32 {
+        let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+        let na: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let nb: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+        dot / (na * nb)
+    }
+
+    /// The security-relevant recall property: with 1 % of the index permitted, the k nearest
+    /// *permitted* vectors must all come back. A top-k-then-filter (even with 4x oversampling)
+    /// returns almost none of them, so this test fails under post-filtering.
+    #[tokio::test]
+    async fn filtered_search_returns_k_permitted_neighbours_at_one_percent_selectivity() {
+        const N: usize = 2_000;
+        const DIM: usize = 16;
+        const K: usize = 10;
+        let vectors = lcg_vectors(N, DIM, 42);
+        let idx = ScopedVectorIndex::with_dimension(DIM);
+        let mut permitted: Vec<(usize, Uuid)> = Vec::new();
+        for (i, v) in vectors.iter().enumerate() {
+            let entry = make_entry(&format!("doc-{i}"), v.clone());
+            let restricted_open = i % 100 == 0; // 1 % carry the set the caller holds
+            let acl_set = if restricted_open { Some(7) } else { Some(8) };
+            if restricted_open {
+                permitted.push((i, entry.id));
+            }
+            idx.upsert_with_attrs(
+                "p",
+                &entry,
+                EntryAttrs {
+                    acl_set,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(permitted.len(), 20);
+        let view = AclView::Allowed(std::collections::HashSet::from([7]));
+        let none = SearchFilter::default();
+        let vf = VectorFilter::new(&view, &none);
+
+        for q in lcg_vectors(5, DIM, 7) {
+            // Ground truth: exact top-K among permitted rows.
+            let mut truth: Vec<(f32, Uuid)> = permitted
+                .iter()
+                .map(|(i, id)| (cosine(&q, &vectors[*i]), *id))
+                .collect();
+            truth.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let want: std::collections::HashSet<Uuid> =
+                truth.iter().take(K).map(|(_, id)| *id).collect();
+
+            let got = idx.search_with_filter("p", &q, K, &vf).await.unwrap();
+            let got_ids: std::collections::HashSet<Uuid> = got.iter().map(|h| h.entry.id).collect();
+            assert_eq!(got.len(), K, "k permitted hits must come back");
+            assert_eq!(got_ids, want, "the k nearest permitted vectors, exactly");
+
+            // The failure mode this replaces: k * 4 oversampled then filtered.
+            let post = idx.search("p", &q, K * 4).await.unwrap();
+            let post_permitted = post
+                .iter()
+                .filter(|h| permitted.iter().any(|(_, id)| *id == h.entry.id))
+                .count();
+            assert!(
+                post_permitted < K,
+                "post-filtering would have found only {post_permitted}/{K}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn filtered_search_applies_facets_project_acl_and_fails_closed() {
+        let idx = ScopedVectorIndex::with_dimension(4);
+        let mk = |c: &str, v: Vec<f32>| make_entry(c, v);
+        let open = mk("open", vec![1.0, 0.0, 0.0, 0.0]);
+        let mine = mk("mine", vec![0.9, 0.1, 0.0, 0.0]);
+        let other = mk("other", vec![0.8, 0.2, 0.0, 0.0]);
+        let nobody = mk("nobody", vec![0.7, 0.3, 0.0, 0.0]);
+        let attrs = |acl_set, project: &str, container: &str| EntryAttrs {
+            acl_set,
+            project: Some(project.into()),
+            container: Some(container.into()),
+            path: Some(format!("{container}/doc").as_str().into()),
+            ..Default::default()
+        };
+        for (e, a) in [
+            (&open, attrs(None, "kb", "ENG")),
+            (&mine, attrs(Some(1), "kb", "ENG")),
+            (&other, attrs(Some(2), "kb", "ENG")),
+            (&nobody, attrs(Some(acl_set_id_empty()), "kb", "OPS")),
+        ] {
+            idx.upsert_with_attrs("p", e, a).await.unwrap();
+        }
+        let q = [1.0, 0.0, 0.0, 0.0];
+        let names = |hits: Vec<SearchResult>| {
+            let mut v: Vec<String> = hits.into_iter().map(|h| h.entry.content).collect();
+            v.sort();
+            v
+        };
+        let none = SearchFilter::default();
+
+        // No principals: unrestricted only.
+        let view = AclView::unrestricted_only();
+        let vf = VectorFilter::new(&view, &none);
+        assert_eq!(
+            names(idx.search_with_filter("p", &q, 10, &vf).await.unwrap()),
+            ["open"]
+        );
+
+        // Holding set 1: open + mine, never set 2 or the empty set.
+        let view = AclView::Allowed(std::collections::HashSet::from([1]));
+        let vf = VectorFilter::new(&view, &none);
+        assert_eq!(
+            names(idx.search_with_filter("p", &q, 10, &vf).await.unwrap()),
+            ["mine", "open"]
+        );
+
+        // Facet + project + path prefix narrow further; bypass sees the rest of the matches.
+        let f = SearchFilter {
+            project: Some("kb".into()),
+            containers: vec!["OPS".into()],
+            path_prefix: Some("OPS/".into()),
+            ..Default::default()
+        };
+        let bypass = AclView::Bypass;
+        let vf = VectorFilter::new(&bypass, &f);
+        assert_eq!(
+            names(idx.search_with_filter("p", &q, 10, &vf).await.unwrap()),
+            ["nobody"]
+        );
+        let vf = VectorFilter::new(&view, &f);
+        assert!(idx
+            .search_with_filter("p", &q, 10, &vf)
+            .await
+            .unwrap()
+            .is_empty());
+        let wrong_project = SearchFilter {
+            project: Some("other".into()),
+            ..Default::default()
+        };
+        let vf = VectorFilter::new(&bypass, &wrong_project);
+        assert!(idx
+            .search_with_filter("p", &q, 10, &vf)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // An in-place ACL change takes effect without re-embedding.
+        assert!(idx.update_attrs(other.id, attrs(None, "kb", "ENG")));
+        let unrestricted = AclView::unrestricted_only();
+        let vf = VectorFilter::new(&unrestricted, &none);
+        assert_eq!(
+            names(idx.search_with_filter("p", &q, 10, &vf).await.unwrap()),
+            ["open", "other"]
+        );
+        assert!(!idx.update_attrs(Uuid::new_v4(), EntryAttrs::default()));
+    }
+
+    fn acl_set_id_empty() -> i64 {
+        crate::memory::acl::acl_set_id(&[])
+    }
+
+    #[tokio::test]
+    async fn attrs_follow_delete_and_rescope() {
+        let idx = ScopedVectorIndex::with_dimension(4);
+        let e = make_entry("x", vec![1.0, 0.0, 0.0, 0.0]);
+        idx.upsert_with_attrs(
+            "p1",
+            &e,
+            EntryAttrs {
+                acl_set: Some(3),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        idx.upsert_with_attrs("p2", &e, EntryAttrs::default())
+            .await
+            .unwrap();
+        let none = SearchFilter::default();
+        let view = AclView::unrestricted_only();
+        let vf = VectorFilter::new(&view, &none);
+        assert!(idx
+            .search_with_filter("p1", &[1.0, 0.0, 0.0, 0.0], 5, &vf)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            idx.search_with_filter("p2", &[1.0, 0.0, 0.0, 0.0], 5, &vf)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        idx.delete(e.id).await.unwrap();
+        assert!(idx
+            .search_with_filter("p2", &[1.0, 0.0, 0.0, 0.0], 5, &vf)
+            .await
+            .unwrap()
+            .is_empty());
     }
 }

@@ -1049,6 +1049,106 @@ impl MemoryStore {
                 },
     ];
 
+    /// (Re)create the cognition views for one tenant (`Some`) or for every tenant (`None`, only
+    /// meaningful with `open_only`), either whole or restricted to rows without an ACL.
+    fn create_views(&self, tenant: Option<&str>, open_only: bool) -> crate::Result<()> {
+        let tenant_pred = |col: &str| match tenant {
+            Some(t) => format!("{col}tenant_id = '{}'", t.replace('\'', "''")),
+            None => "TRUE".to_string(),
+        };
+        let view_name = |table: &str| match (tenant, open_only) {
+            (Some(t), false) => super::episodic::EpisodicStore::tenant_scoped_view_name(table, t),
+            (Some(t), true) => format!(
+                "{}_open",
+                super::episodic::EpisodicStore::tenant_scoped_view_name(table, t)
+            ),
+            (None, _) => format!("{table}__t_open_all"),
+        };
+        let mut batch = String::new();
+        for table in Self::SQL_TABLES {
+            let view = view_name(table);
+            let body = if !open_only {
+                format!("SELECT * FROM {table} WHERE {}", tenant_pred(""))
+            } else {
+                match *table {
+                    "memories" => format!(
+                        "SELECT * FROM memories WHERE {} AND acl_set IS NULL",
+                        tenant_pred("")
+                    ),
+                    "memory_edges" => format!(
+                        "SELECT e.* FROM memory_edges e WHERE {} AND (e.source_memory_id IS NULL \
+                         OR e.source_memory_id IN (SELECT id FROM memories WHERE acl_set IS NULL))",
+                        tenant_pred("e.")
+                    ),
+                    "memory_attachments" => format!(
+                        "SELECT a.* FROM memory_attachments a WHERE {} AND (a.memory_id IS NULL \
+                         OR a.memory_id IN (SELECT id FROM memories WHERE acl_set IS NULL))",
+                        tenant_pred("a.")
+                    ),
+                    // Grants relate users to users; they carry no memory content.
+                    other => format!("SELECT * FROM {other} WHERE {}", tenant_pred("")),
+                }
+            };
+            batch.push_str(&format!("CREATE OR REPLACE VIEW {view} AS {body};"));
+        }
+        self.write_db
+            .lock()
+            .execute_batch(&batch)
+            .map_err(|e| crate::Error::Query(format!("create tenant view: {e}")))
+    }
+
+    /// Ids among `ids` whose memory row exists **and** that `view` permits (any state: an
+    /// edge or attachment of a superseded memory is as restricted as the memory was).
+    pub async fn permitted_ids(
+        &self,
+        ids: &[Uuid],
+        view: &AclView,
+    ) -> crate::Result<std::collections::HashSet<Uuid>> {
+        let mut out = std::collections::HashSet::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        for chunk in ids.chunks(512) {
+            let marks = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT id FROM memories WHERE id IN ({marks}){}",
+                view.sql_clause("acl_set")
+            );
+            let db = self.read_conn();
+            let mut stmt = db
+                .prepare(&sql)
+                .map_err(|e| crate::Error::Query(e.to_string()))?;
+            let params: Vec<String> = chunk.iter().map(|i| i.to_string()).collect();
+            let rows = stmt
+                .query_map(duckdb::params_from_iter(params.iter()), |r| {
+                    r.get::<_, String>(0)
+                })
+                .map_err(|e| crate::Error::Query(e.to_string()))?;
+            out.extend(
+                rows.filter_map(|r| r.ok())
+                    .filter_map(|s| Uuid::parse_str(&s).ok()),
+            );
+        }
+        Ok(out)
+    }
+
+    /// Keep the edges `view` permits. An edge is as restricted as the memory it was extracted
+    /// from; an edge with no source memory (linked by hand) is unrestricted; an edge whose source
+    /// memory row no longer exists is hidden (fail closed: its ACL cannot be known).
+    pub async fn filter_edges(&self, view: &AclView, edges: Vec<Edge>) -> crate::Result<Vec<Edge>> {
+        if view.is_bypass() || edges.is_empty() {
+            return Ok(edges);
+        }
+        let sources: Vec<Uuid> = edges.iter().filter_map(|e| e.source_memory_id).collect();
+        let ok = self.permitted_ids(&sources, view).await?;
+        Ok(edges
+            .into_iter()
+            .filter(|e| e.source_memory_id.is_none_or(|m| ok.contains(&m)))
+            .collect())
+    }
+
     fn read_conn(&self) -> parking_lot::MutexGuard<'_, Connection> {
         let idx = self.read_next.fetch_add(1, Ordering::Relaxed) % self.read_pool.len();
         self.read_pool[idx].lock()
@@ -1638,15 +1738,29 @@ impl MemoryStore {
         scope: &MemoryScope,
         limit: usize,
     ) -> crate::Result<Vec<Memory>> {
+        self.list_pending_view(scope, limit, &AclView::Bypass).await
+    }
+
+    /// [`Self::list_pending`] restricted to the rows `view` permits.
+    pub async fn list_pending_view(
+        &self,
+        scope: &MemoryScope,
+        limit: usize,
+        view: &AclView,
+    ) -> crate::Result<Vec<Memory>> {
         let (where_sql, params) = scope.where_clause();
         let sql = format!(
-            "SELECT {} FROM memories WHERE {} AND state = 'pending' \
+            "SELECT {} FROM memories WHERE {} AND state = 'pending'{} \
              ORDER BY created_at ASC LIMIT {}",
             Self::SELECT_COLS,
             where_sql,
+            view.sql_clause("acl_set"),
             limit.clamp(1, 10_000)
         );
-        self.query_memories(&sql, &params)
+        Ok(Self::only_permitted(
+            view,
+            self.query_memories(&sql, &params)?,
+        ))
     }
 
     /// Active memories in a scope, most important / most recent first.
@@ -1655,15 +1769,41 @@ impl MemoryStore {
         scope: &MemoryScope,
         limit: usize,
     ) -> crate::Result<Vec<Memory>> {
+        self.list_active_view(scope, limit, &AclView::Bypass).await
+    }
+
+    /// [`Self::list_active`] restricted to the rows `view` permits. The ACL is part of the SQL, so
+    /// the `LIMIT` counts permitted rows only; the result is re-checked in Rust as well.
+    pub async fn list_active_view(
+        &self,
+        scope: &MemoryScope,
+        limit: usize,
+        view: &AclView,
+    ) -> crate::Result<Vec<Memory>> {
         let (where_sql, params) = scope.where_clause();
         let sql = format!(
-            "SELECT {} FROM memories WHERE {} AND state = 'active' \
+            "SELECT {} FROM memories WHERE {} AND state = 'active'{} \
              ORDER BY importance DESC, valid_from DESC LIMIT {}",
             Self::SELECT_COLS,
             where_sql,
+            view.sql_clause("acl_set"),
             limit.clamp(1, 10_000)
         );
-        self.query_memories(&sql, &params)
+        Ok(Self::only_permitted(
+            view,
+            self.query_memories(&sql, &params)?,
+        ))
+    }
+
+    /// Drop the memories `view` does not permit (defence in depth after an SQL-side filter, and
+    /// the whole filter for reads that cannot push it down).
+    pub fn only_permitted(view: &AclView, mems: Vec<Memory>) -> Vec<Memory> {
+        if view.is_bypass() {
+            return mems;
+        }
+        mems.into_iter()
+            .filter(|m| view.permits_acl(m.acl.as_deref()))
+            .collect()
     }
 
     /// Every active memory in `scope` belonging to document `doc_path` — the document's own
@@ -1725,6 +1865,7 @@ impl MemoryStore {
         &self,
         ids: &[Uuid],
         scope: &MemoryScope,
+        view: &AclView,
     ) -> crate::Result<Vec<Memory>> {
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -1737,22 +1878,26 @@ impl MemoryStore {
                 .collect::<Vec<_>>()
                 .join(",");
             let sql = format!(
-                "SELECT {} FROM memories WHERE {} AND state = 'active' AND id IN ({})",
+                "SELECT {} FROM memories WHERE {} AND state = 'active' AND id IN ({}){}",
                 Self::SELECT_COLS,
                 where_sql,
-                placeholders
+                placeholders,
+                view.sql_clause("acl_set"),
             );
             let mut params = scope_params.clone();
             params.extend(chunk.iter().map(|id| id.to_string()));
-            for m in self.query_memories(&sql, &params)? {
+            // The index proposed these ids, the store disposes: re-checked here whatever the index
+            // believed about the row's ACL.
+            for m in Self::only_permitted(view, self.query_memories(&sql, &params)?) {
                 found.insert(m.id, m);
             }
         }
         Ok(ids.iter().filter_map(|id| found.remove(id)).collect())
     }
 
-    /// Page through the active corpus returning only what the lexical index needs
-    /// (`id`, scope, `subject`, `content`) — used to rebuild the index on boot / on reindex.
+    /// Page through the active corpus returning only what the lexical index needs (id, scope,
+    /// project, subject, content, ACL set and facets) — used to rebuild the index on boot / on
+    /// reindex.
     ///
     /// Ordered by `id` (unique and stable) so paging can't skip or repeat a row, and deliberately
     /// narrow so rebuilding a large corpus doesn't materialize whole `Memory` rows.
@@ -1760,35 +1905,57 @@ impl MemoryStore {
         &self,
         offset: usize,
         limit: usize,
-    ) -> crate::Result<Vec<(Uuid, MemoryScope, Option<String>, Option<String>, String)>> {
+    ) -> crate::Result<Vec<super::lexical::LexicalEntry>> {
         let db = self.read_conn();
-        let sql = "SELECT id, tenant_id, user_id, agent_id, session_id, subject, content, project \
+        let sql =
+            "SELECT id, tenant_id, user_id, agent_id, session_id, subject, content, project, \
+                   acl_set, doc_source, doc_container, doc_lang, doc_modified::VARCHAR \
                    FROM memories WHERE state = 'active' ORDER BY id LIMIT ? OFFSET ?";
         let mut stmt = db
             .prepare(sql)
             .map_err(|e| crate::Error::Query(e.to_string()))?;
         let rows = stmt
             .query_map([limit as i64, offset as i64], |row| {
+                let id: String = row.get(0)?;
+                let scope = MemoryScope {
+                    tenant_id: row.get::<_, String>(1)?,
+                    user_id: row.get::<_, Option<String>>(2)?,
+                    agent_id: row.get::<_, Option<String>>(3)?,
+                    session_id: row.get::<_, Option<String>>(4)?,
+                };
+                // Strict: a row whose ACL column cannot be read must not be indexed as open.
+                let acl_set: Option<i64> = row.get::<_, Option<i64>>(8)?;
+                let modified: Option<String> = row.get::<_, Option<String>>(12)?;
                 Ok((
-                    row.get::<_, String>(0)?,
-                    MemoryScope {
-                        tenant_id: row.get::<_, String>(1)?,
-                        user_id: row.get::<_, Option<String>>(2)?,
-                        agent_id: row.get::<_, Option<String>>(3)?,
-                        session_id: row.get::<_, Option<String>>(4)?,
-                    },
+                    id,
+                    scope,
                     row.get::<_, Option<String>>(7)?,
                     row.get::<_, Option<String>>(5)?,
                     row.get::<_, String>(6)?,
+                    acl_set,
+                    DocFacets {
+                        source: row.get::<_, Option<String>>(9)?,
+                        container: row.get::<_, Option<String>>(10)?,
+                        lang: row.get::<_, Option<String>>(11)?,
+                        modified_at: modified.as_deref().map(parse_ts),
+                    },
                 ))
             })
             .map_err(|e| crate::Error::Query(e.to_string()))?;
         Ok(rows
             .filter_map(|r| r.ok())
-            .filter_map(|(id, scope, project, subject, content)| {
+            .filter_map(|(id, scope, project, subject, content, acl_set, facets)| {
                 Uuid::parse_str(&id)
                     .ok()
-                    .map(|id| (id, scope, project, subject, content))
+                    .map(|id| super::lexical::LexicalEntry {
+                        id,
+                        scope_key: scope_partition_key(&scope),
+                        project,
+                        subject,
+                        content,
+                        acl_set,
+                        facets,
+                    })
             })
             .collect())
     }
@@ -1806,11 +1973,25 @@ impl MemoryStore {
         offset: usize,
         filter: &MemoryFilter,
     ) -> crate::Result<Vec<Memory>> {
+        self.list_paged_view(scope, limit, offset, filter, &AclView::Bypass)
+            .await
+    }
+
+    /// [`Self::list_paged`] restricted to the rows `view` permits (in SQL, so pages stay full).
+    pub async fn list_paged_view(
+        &self,
+        scope: &MemoryScope,
+        limit: usize,
+        offset: usize,
+        filter: &MemoryFilter,
+        view: &AclView,
+    ) -> crate::Result<Vec<Memory>> {
         let (where_sql, mut params) = scope.where_clause();
         let mut sql = format!(
-            "SELECT {} FROM memories WHERE {} AND state = 'active'",
+            "SELECT {} FROM memories WHERE {} AND state = 'active'{}",
             Self::SELECT_COLS,
             where_sql,
+            view.sql_clause("acl_set"),
         );
         // Order matters: every `?` pushed below must line up positionally with `params`. Inlined
         // (numeric/date) clauses consume no parameter, so they don't affect that alignment.
@@ -1845,7 +2026,10 @@ impl MemoryStore {
             limit.clamp(1, 10_000),
             offset.min(10_000_000),
         ));
-        self.query_memories(&sql, &params)
+        Ok(Self::only_permitted(
+            view,
+            self.query_memories(&sql, &params)?,
+        ))
     }
 
     /// All active memories for a tenant (across every user/agent/session scope) — used for
@@ -1868,42 +2052,80 @@ impl MemoryStore {
         "memory_attachments",
     ];
 
+    /// Tables of the cognition database that SQL must never reach, whatever the caller: the ACL
+    /// registry (principal lists are e-mail addresses, across tenants) and the migration ledger.
+    pub(crate) const SQL_FORBIDDEN_TABLES: &'static [&'static str] =
+        &["memory_acl_sets", "memory_schema_migrations"];
+
     /// Execute a **read-only** SQL query against the cognition tables (`memories`, `memory_edges`,
     /// `memory_grants`, `memory_attachments`) — the path that makes `SELECT … FROM memories` (incl.
     /// bi-temporal `valid_from`/`valid_to`) work over REST/PG-wire/gRPC/MCP. SELECT-only (writes and
     /// filesystem/network functions rejected). When `tenant` is `Some`, every cognition table is
     /// rewritten to a per-tenant view so a tenant only ever reads its own rows (fails closed).
+    ///
+    /// This is the **unfiltered** form ([`AclView::Bypass`]); a caller-facing path uses
+    /// [`Self::query_sql_view`].
     pub fn query_sql(
         &self,
         sql: &str,
         tenant: Option<&str>,
         max_rows: usize,
     ) -> crate::Result<Vec<serde_json::Value>> {
-        crate::query::sql_guard::validate_read_only(sql)?;
+        self.query_sql_view(sql, tenant, max_rows, &AclView::Bypass)
+    }
 
-        let effective = match tenant {
-            Some(t) => {
+    /// [`Self::query_sql`] for a caller with a view.
+    ///
+    /// SQL callers cannot assert principals, so any view other than [`AclView::Bypass`] reads the
+    /// **unrestricted-only** form of every cognition table: `memories` without rows that carry an
+    /// ACL, and `memory_edges` / `memory_attachments` without the rows tied to such a memory (an
+    /// edge or attachment of a restricted memory is restricted; one whose memory is gone is
+    /// hidden too — fail closed). `memory_grants` names users, not memories, so it needs no
+    /// extra filter. The ACL registry itself is never queryable.
+    pub fn query_sql_view(
+        &self,
+        sql: &str,
+        tenant: Option<&str>,
+        max_rows: usize,
+        view: &AclView,
+    ) -> crate::Result<Vec<serde_json::Value>> {
+        crate::query::sql_guard::validate_read_only(sql)?;
+        crate::query::sql_guard::reject_tables(sql, Self::SQL_FORBIDDEN_TABLES)?;
+
+        let open_only = !view.is_bypass();
+        let effective = match (tenant, open_only) {
+            (None, false) => sql.to_string(),
+            (Some(t), open_only) => {
                 // Rewrite BEFORE touching the catalog, then ensure the per-tenant views exist.
-                let rewritten = crate::query::sql_guard::scope_tables(sql, t, Self::SQL_TABLES)?;
-                if !self.tenant_views_created.contains(t) {
-                    let escaped = t.replace('\'', "''");
-                    let mut batch = String::new();
-                    for table in Self::SQL_TABLES {
-                        let view =
-                            super::episodic::EpisodicStore::tenant_scoped_view_name(table, t);
-                        batch.push_str(&format!(
-                            "CREATE OR REPLACE VIEW {view} AS SELECT * FROM {table} WHERE tenant_id = '{escaped}';"
-                        ));
-                    }
-                    self.write_db
-                        .lock()
-                        .execute_batch(&batch)
-                        .map_err(|e| crate::Error::Query(format!("create tenant view: {e}")))?;
-                    self.tenant_views_created.insert(t.to_string());
+                let suffix = if open_only { "_open" } else { "" };
+                let rewritten =
+                    crate::query::sql_guard::scope_tables_with(sql, Self::SQL_TABLES, &|table| {
+                        format!(
+                            "{}{suffix}",
+                            super::episodic::EpisodicStore::tenant_scoped_view_name(table, t)
+                        )
+                    })?;
+                let key = format!("{t}\u{0}{suffix}");
+                if !self.tenant_views_created.contains(&key) {
+                    self.create_views(Some(t), open_only)?;
+                    self.tenant_views_created.insert(key);
                 }
                 rewritten
             }
-            None => sql.to_string(),
+            (None, true) => {
+                // No tenant bound to the caller (a global key) but a restricted view: the
+                // ACL-open views over every tenant.
+                let rewritten =
+                    crate::query::sql_guard::scope_tables_with(sql, Self::SQL_TABLES, &|table| {
+                        format!("{table}__t_open_all")
+                    })?;
+                let key = "\u{0}open_all".to_string();
+                if !self.tenant_views_created.contains(&key) {
+                    self.create_views(None, true)?;
+                    self.tenant_views_created.insert(key);
+                }
+                rewritten
+            }
         };
 
         let db = self.read_conn();
@@ -1943,9 +2165,13 @@ impl MemoryStore {
     /// Active memories a tenant has explicitly marked published (`metadata.published == true`),
     /// filtered **in SQL** so the LIMIT is applied *after* the published predicate — an older
     /// published memory is never truncated away by newer unpublished ones (unlike fetch-then-filter).
+    ///
+    /// The published view is public and anonymous, so it is **unrestricted-only**: a memory
+    /// carrying an ACL is never published, whatever its metadata says.
     pub async fn list_published(&self, tenant: &str, limit: usize) -> crate::Result<Vec<Memory>> {
         let sql = format!(
             "SELECT {} FROM memories WHERE tenant_id = ? AND state = 'active' \
+             AND acl_set IS NULL \
              AND json_extract_string(metadata, '$.published') = 'true' \
              ORDER BY updated_at DESC LIMIT {}",
             Self::SELECT_COLS,
@@ -2372,14 +2598,25 @@ impl MemoryStore {
     /// Distinct active-memory scopes (user/agent/session) with counts, most-populated first.
     /// Tenant-scoped when `tenant` is `Some`. Complements state/episodic scope enumeration.
     pub async fn scopes(&self, tenant: Option<&str>) -> crate::Result<Vec<MemoryScopeCount>> {
+        self.scopes_view(tenant, &AclView::Bypass).await
+    }
+
+    /// [`Self::scopes`] counting only the rows `view` permits (a count of restricted rows is
+    /// itself a leak: it tells a caller how much it cannot see, per user).
+    pub async fn scopes_view(
+        &self,
+        tenant: Option<&str>,
+        view: &AclView,
+    ) -> crate::Result<Vec<MemoryScopeCount>> {
         let db = self.read_conn();
         let (filter, params): (&str, Vec<String>) = match tenant {
             Some(t) => ("AND tenant_id = ?", vec![t.to_string()]),
             None => ("", vec![]),
         };
+        let acl = view.sql_clause("acl_set");
         let sql = format!(
             "SELECT user_id, agent_id, session_id, COUNT(*) AS n FROM memories \
-             WHERE state = 'active' {filter} \
+             WHERE state = 'active' {filter}{acl} \
              GROUP BY user_id, agent_id, session_id ORDER BY n DESC LIMIT 10000"
         );
         let mut stmt = db

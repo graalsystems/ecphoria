@@ -47,8 +47,24 @@
 use std::path::Path;
 
 use parking_lot::Mutex;
+use rusqlite::types::Value;
 use rusqlite::Connection;
 use uuid::Uuid;
+
+use super::acl::{AclView, DocFacets, SearchFilter};
+
+/// Version of the on-disk layout (`PRAGMA user_version`). Bumped whenever `mem_docs` changes shape:
+/// an index written by an older build is dropped on open and refilled by the boot-time rebuild
+/// from DuckDB (the source of truth), never read with columns it does not have.
+///
+/// - 1 (implicit, `user_version = 0`): `id, scope, project`.
+/// - 2: adds `acl_set`, `doc_source`, `doc_container`, `doc_lang`, `doc_modified`, `path`.
+const SCHEMA_VERSION: i64 = 2;
+
+/// Up to this many permitted set ids are pushed into the SQL (`acl_set IN (…)`); beyond it the
+/// ACL is checked in Rust while the ranked matches are enumerated, so a caller holding thousands
+/// of sets does not build a statement of thousands of literals.
+pub const ACL_SQL_PUSHDOWN_MAX: usize = 256;
 
 /// One memory as the index stores it.
 #[derive(Debug, Clone)]
@@ -60,11 +76,51 @@ pub struct LexicalEntry {
     pub project: Option<String>,
     pub subject: Option<String>,
     pub content: String,
+    /// `memories.acl_set`: `None` = unrestricted.
+    pub acl_set: Option<i64>,
+    pub facets: DocFacets,
+}
+
+impl LexicalEntry {
+    /// Entry for a memory (the ACL set id is re-derived from the hydrated `Memory.acl`).
+    pub fn from_memory(m: &super::cognition::Memory) -> Self {
+        Self {
+            id: m.id,
+            scope_key: super::cognition::scope_partition_key(&m.scope),
+            project: m.project.clone(),
+            subject: m.subject.clone(),
+            content: m.content.clone(),
+            acl_set: m.acl.as_ref().map(|a| super::acl::acl_set_id(a)),
+            facets: m.facets.clone(),
+        }
+    }
+}
+
+/// What one filtered lexical search found and how much work it took.
+#[derive(Debug, Clone, Default)]
+pub struct LexicalHits {
+    /// `(id, score)` best first, only rows the view permits and the filter matches.
+    pub hits: Vec<(Uuid, f32)>,
+    /// Ranked matches read from the index (permitted or not).
+    pub examined: usize,
+    /// The ceiling on examined rows stopped the enumeration before `limit` permitted hits were
+    /// found: recall for this caller may be incomplete.
+    pub ceiling_reached: bool,
 }
 
 /// Inverted index over memory `subject` + `content`, partitioned by exact scope.
+///
+/// ## Where the ACL and facets live
+///
+/// `mem_docs` is already the rowid-keyed side table of the FTS5 table, so the ACL set id, the
+/// facets and the document path are ordinary columns there rather than `UNINDEXED` FTS5 columns:
+/// regular columns can be filtered in SQL with the existing `(scope, project)` index, they are
+/// never tokenised, and updating one needs no FTS5 delete/insert of the text.
 pub struct LexicalIndex {
     db: Mutex<Connection>,
+    /// The file on disk was written by an older layout and has been emptied; the caller must
+    /// refill it (the engine always does on boot).
+    migrated: bool,
 }
 
 impl std::fmt::Debug for LexicalIndex {
@@ -88,14 +144,44 @@ impl LexicalIndex {
         }
         .map_err(|e| crate::Error::Storage(format!("failed to open lexical index: {e}")))?;
 
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             CREATE TABLE IF NOT EXISTS mem_docs (
-                 rowid   INTEGER PRIMARY KEY AUTOINCREMENT,
-                 id      TEXT NOT NULL UNIQUE,
-                 scope   TEXT NOT NULL,
-                 project TEXT
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
+            .map_err(|e| crate::Error::Storage(format!("failed to init lexical index: {e}")))?;
+
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(|e| crate::Error::Storage(format!("lexical version: {e}")))?;
+        let has_tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('mem_docs', 'mem_fts')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| crate::Error::Storage(format!("lexical schema probe: {e}")))?;
+        let migrated = version < SCHEMA_VERSION && has_tables > 0;
+        if migrated {
+            // The old layout has no ACL column to filter on, so it cannot be trusted to serve a
+            // restricted corpus: drop it whole. Rebuilding from DuckDB is the designed recovery.
+            tracing::warn!(
+                from = version,
+                to = SCHEMA_VERSION,
+                "lexical index layout is outdated: dropping it, it will be rebuilt from the store"
+            );
+            conn.execute_batch("DROP TABLE IF EXISTS mem_fts; DROP TABLE IF EXISTS mem_docs;")
+                .map_err(|e| crate::Error::Storage(format!("lexical migrate: {e}")))?;
+        }
+
+        conn.execute_batch(&format!(
+            "CREATE TABLE IF NOT EXISTS mem_docs (
+                 rowid         INTEGER PRIMARY KEY AUTOINCREMENT,
+                 id            TEXT NOT NULL UNIQUE,
+                 scope         TEXT NOT NULL,
+                 project       TEXT,
+                 acl_set       INTEGER,
+                 doc_source    TEXT,
+                 doc_container TEXT,
+                 doc_lang      TEXT,
+                 doc_modified  INTEGER,
+                 path          TEXT
              );
              CREATE INDEX IF NOT EXISTS mem_docs_scope ON mem_docs(scope);
              CREATE INDEX IF NOT EXISTS mem_docs_project ON mem_docs(scope, project);
@@ -103,12 +189,14 @@ impl LexicalIndex {
                  subject,
                  content,
                  tokenize = \"porter unicode61 tokenchars '-_.'\"
-             );",
-        )
+             );
+             PRAGMA user_version = {SCHEMA_VERSION};"
+        ))
         .map_err(|e| crate::Error::Storage(format!("failed to init lexical index: {e}")))?;
 
         Ok(Self {
             db: Mutex::new(conn),
+            migrated,
         })
     }
 
@@ -117,20 +205,19 @@ impl LexicalIndex {
         Self::open(Path::new(":memory:"))
     }
 
-    /// Index (or re-index) one memory. Idempotent on `id`.
-    pub fn upsert(
-        &self,
-        id: Uuid,
-        scope_key: &str,
-        project: Option<&str>,
-        subject: Option<&str>,
-        content: &str,
-    ) -> crate::Result<()> {
-        let mut db = self.db.lock();
-        let tx = db
-            .transaction()
-            .map_err(|e| crate::Error::Storage(format!("lexical tx: {e}")))?;
-        let id_s = id.to_string();
+    /// Whether opening dropped an index written by an older layout (so it is empty and needs a
+    /// rebuild from the store).
+    pub fn was_migrated(&self) -> bool {
+        self.migrated
+    }
+
+    /// Document path of a section subject: the part before the first `#`.
+    fn path_of(subject: Option<&str>) -> Option<String> {
+        subject.map(|s| s.split('#').next().unwrap_or(s).to_string())
+    }
+
+    fn write_entry(tx: &rusqlite::Transaction<'_>, e: &LexicalEntry) -> crate::Result<()> {
+        let id_s = e.id.to_string();
         // Drop any previous body for this id before re-inserting: FTS5 has no upsert.
         tx.execute(
             "DELETE FROM mem_fts WHERE rowid = (SELECT rowid FROM mem_docs WHERE id = ?1)",
@@ -138,9 +225,25 @@ impl LexicalIndex {
         )
         .map_err(|e| crate::Error::Storage(format!("lexical delete: {e}")))?;
         tx.execute(
-            "INSERT INTO mem_docs(id, scope, project) VALUES(?1, ?2, ?3)
-             ON CONFLICT(id) DO UPDATE SET scope = excluded.scope, project = excluded.project",
-            rusqlite::params![&id_s, scope_key, project],
+            "INSERT INTO mem_docs(id, scope, project, acl_set, doc_source, doc_container,
+                                  doc_lang, doc_modified, path)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                 scope = excluded.scope, project = excluded.project,
+                 acl_set = excluded.acl_set, doc_source = excluded.doc_source,
+                 doc_container = excluded.doc_container, doc_lang = excluded.doc_lang,
+                 doc_modified = excluded.doc_modified, path = excluded.path",
+            rusqlite::params![
+                &id_s,
+                e.scope_key,
+                e.project,
+                e.acl_set,
+                e.facets.source,
+                e.facets.container,
+                e.facets.lang,
+                e.facets.modified_at.map(|t| t.timestamp_micros()),
+                Self::path_of(e.subject.as_deref()),
+            ],
         )
         .map_err(|e| crate::Error::Storage(format!("lexical doc upsert: {e}")))?;
         let rowid: i64 = tx
@@ -150,12 +253,15 @@ impl LexicalIndex {
             .map_err(|e| crate::Error::Storage(format!("lexical rowid: {e}")))?;
         tx.execute(
             "INSERT INTO mem_fts(rowid, subject, content) VALUES(?1, ?2, ?3)",
-            rusqlite::params![rowid, subject.unwrap_or(""), content],
+            rusqlite::params![rowid, e.subject.as_deref().unwrap_or(""), e.content],
         )
         .map_err(|e| crate::Error::Storage(format!("lexical fts insert: {e}")))?;
-        tx.commit()
-            .map_err(|e| crate::Error::Storage(format!("lexical commit: {e}")))?;
         Ok(())
+    }
+
+    /// Index (or re-index) one memory. Idempotent on `id`.
+    pub fn upsert(&self, entry: &LexicalEntry) -> crate::Result<()> {
+        self.upsert_batch(std::slice::from_ref(entry))
     }
 
     /// Index many memories in a single transaction.
@@ -170,40 +276,25 @@ impl LexicalIndex {
         let tx = db
             .transaction()
             .map_err(|e| crate::Error::Storage(format!("lexical tx: {e}")))?;
-        for LexicalEntry {
-            id,
-            scope_key,
-            project,
-            subject,
-            content,
-        } in rows
-        {
-            let id_s = id.to_string();
-            tx.execute(
-                "DELETE FROM mem_fts WHERE rowid = (SELECT rowid FROM mem_docs WHERE id = ?1)",
-                [&id_s],
-            )
-            .map_err(|e| crate::Error::Storage(format!("lexical delete: {e}")))?;
-            tx.execute(
-                "INSERT INTO mem_docs(id, scope, project) VALUES(?1, ?2, ?3)
-                 ON CONFLICT(id) DO UPDATE SET scope = excluded.scope, project = excluded.project",
-                rusqlite::params![&id_s, scope_key, project],
-            )
-            .map_err(|e| crate::Error::Storage(format!("lexical doc upsert: {e}")))?;
-            let rowid: i64 = tx
-                .query_row("SELECT rowid FROM mem_docs WHERE id = ?1", [&id_s], |r| {
-                    r.get(0)
-                })
-                .map_err(|e| crate::Error::Storage(format!("lexical rowid: {e}")))?;
-            tx.execute(
-                "INSERT INTO mem_fts(rowid, subject, content) VALUES(?1, ?2, ?3)",
-                rusqlite::params![rowid, subject.as_deref().unwrap_or(""), content],
-            )
-            .map_err(|e| crate::Error::Storage(format!("lexical fts insert: {e}")))?;
+        for row in rows {
+            Self::write_entry(&tx, row)?;
         }
         tx.commit()
             .map_err(|e| crate::Error::Storage(format!("lexical commit: {e}")))?;
         Ok(())
+    }
+
+    /// Change only the ACL set of an already indexed memory (no re-tokenisation). Returns whether
+    /// the id was indexed.
+    pub fn set_acl(&self, id: Uuid, acl_set: Option<i64>) -> crate::Result<bool> {
+        let db = self.db.lock();
+        let n = db
+            .execute(
+                "UPDATE mem_docs SET acl_set = ?2 WHERE id = ?1",
+                rusqlite::params![id.to_string(), acl_set],
+            )
+            .map_err(|e| crate::Error::Storage(format!("lexical set acl: {e}")))?;
+        Ok(n > 0)
     }
 
     /// Remove a memory from the index. Absent ids are a no-op.
@@ -245,7 +336,8 @@ impl LexicalIndex {
         self.len() == 0
     }
 
-    /// Rank memories in `scope_key` against `query`, best first.
+    /// Rank memories in `scope_key` against `query`, best first, with no ACL and no facet filter
+    /// (internal callers and tests; a caller-facing read uses [`Self::search_filtered`]).
     ///
     /// Returns `(id, score)` with score > 0 and larger = better (SQLite's `bm25()` returns
     /// negative values where more-negative is a better match, so it is negated here to match the
@@ -260,38 +352,157 @@ impl LexicalIndex {
         query: &str,
         limit: usize,
     ) -> crate::Result<Vec<(Uuid, f32)>> {
+        let filter = SearchFilter {
+            project: project.map(str::to_string),
+            ..Default::default()
+        };
+        Ok(self
+            .search_filtered(
+                scope_key,
+                &filter,
+                &AclView::Bypass,
+                query,
+                limit,
+                usize::MAX,
+            )?
+            .hits)
+    }
+
+    /// Ranked search for a caller with a view.
+    ///
+    /// Project and facets are filtered in SQL. The ACL is applied **while enumerating** the
+    /// ranked matches: rows are read best-first until `limit` *permitted* candidates are
+    /// collected, so a selective ACL cannot starve the result the way a post-filter over a fixed
+    /// top-N does. `max_examined` bounds the rows read in the worst case (a caller who may see
+    /// almost nothing in a huge match set); hitting it is reported in
+    /// [`LexicalHits::ceiling_reached`], logged, and counted in
+    /// `ecphoria_lexical_acl_ceiling_total`.
+    ///
+    /// A small allowed-set list is also pushed into the SQL (`acl_set IS NULL OR acl_set IN (…)`)
+    /// so non-permitted rows are never read at all; with thousands of sets the check stays in Rust.
+    /// The check in Rust always runs, whichever way the SQL went.
+    pub fn search_filtered(
+        &self,
+        scope_key: &str,
+        filter: &SearchFilter,
+        view: &AclView,
+        query: &str,
+        limit: usize,
+        max_examined: usize,
+    ) -> crate::Result<LexicalHits> {
         let match_expr = match build_match_expr(query) {
             Some(e) => e,
-            None => return Ok(Vec::new()),
+            None => return Ok(LexicalHits::default()),
         };
+        if limit == 0 {
+            return Ok(LexicalHits::default());
+        }
+
+        let mut sql = String::from(
+            "SELECT d.id, d.acl_set, bm25(mem_fts) AS score
+             FROM mem_fts
+             JOIN mem_docs d ON d.rowid = mem_fts.rowid
+             WHERE mem_fts MATCH ?1 AND d.scope = ?2",
+        );
+        let mut params: Vec<Value> =
+            vec![Value::Text(match_expr), Value::Text(scope_key.to_string())];
+        // Bind a value and return its positional name (`?N`).
+        fn bind(params: &mut Vec<Value>, v: Value) -> String {
+            params.push(v);
+            format!("?{}", params.len())
+        }
+        if let Some(p) = &filter.project {
+            let n = bind(&mut params, Value::Text(p.clone()));
+            sql.push_str(&format!(" AND d.project = {n}"));
+        }
+        for (col, wanted) in [
+            ("d.doc_source", &filter.sources),
+            ("d.doc_container", &filter.containers),
+            ("d.doc_lang", &filter.langs),
+        ] {
+            if wanted.is_empty() {
+                continue;
+            }
+            let marks: Vec<String> = wanted
+                .iter()
+                .map(|w| bind(&mut params, Value::Text(w.clone())))
+                .collect();
+            sql.push_str(&format!(" AND {col} IN ({})", marks.join(",")));
+        }
+        if let Some(t) = filter.modified_after {
+            let n = bind(&mut params, Value::Integer(t.timestamp_micros()));
+            sql.push_str(&format!(" AND d.doc_modified >= {n}"));
+        }
+        if let Some(t) = filter.modified_before {
+            let n = bind(&mut params, Value::Integer(t.timestamp_micros()));
+            sql.push_str(&format!(" AND d.doc_modified < {n}"));
+        }
+        if let Some(prefix) = &filter.path_prefix {
+            let n = bind(&mut params, Value::Integer(prefix.chars().count() as i64));
+            let p = bind(&mut params, Value::Text(prefix.clone()));
+            sql.push_str(&format!(" AND substr(d.path, 1, {n}) = {p}"));
+        }
+        if let AclView::Allowed(sets) = view {
+            if sets.len() <= ACL_SQL_PUSHDOWN_MAX {
+                sql.push_str(&view.sql_clause("d.acl_set"));
+            }
+        }
+        sql.push_str(" ORDER BY score");
+        // The SQL bound is the ceiling itself: SQLite then keeps a top-N heap instead of sorting
+        // every match, and the loop below can never read more than the ceiling.
+        let sql_cap = max_examined.min(i64::MAX as usize) as i64;
+        let n = bind(&mut params, Value::Integer(sql_cap));
+        sql.push_str(&format!(" LIMIT {n}"));
+
         let db = self.db.lock();
         let mut stmt = db
-            .prepare(
-                // `?3 IS NULL` keeps one prepared statement for both the filtered and unfiltered
-                // case; the index on (scope, project) serves either.
-                "SELECT d.id, bm25(mem_fts) AS score
-                 FROM mem_fts
-                 JOIN mem_docs d ON d.rowid = mem_fts.rowid
-                 WHERE mem_fts MATCH ?1 AND d.scope = ?2
-                   AND (?3 IS NULL OR d.project = ?3)
-                 ORDER BY score
-                 LIMIT ?4",
-            )
+            .prepare(&sql)
             .map_err(|e| crate::Error::Query(format!("lexical prepare: {e}")))?;
-        let rows = stmt
-            .query_map(
-                rusqlite::params![match_expr, scope_key, project, limit as i64],
-                |row| {
-                    let id: String = row.get(0)?;
-                    let score: f64 = row.get(1)?;
-                    Ok((id, score))
-                },
-            )
+        let mut rows = stmt
+            .query(rusqlite::params_from_iter(params.iter()))
             .map_err(|e| crate::Error::Query(format!("lexical query: {e}")))?;
-        Ok(rows
-            .filter_map(|r| r.ok())
-            .filter_map(|(id, score)| Uuid::parse_str(&id).ok().map(|u| (u, -score as f32)))
-            .collect())
+
+        let mut out = LexicalHits::default();
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| crate::Error::Query(format!("lexical row: {e}")))?
+        {
+            out.examined += 1;
+            let id: String = row
+                .get(0)
+                .map_err(|e| crate::Error::Query(format!("lexical row: {e}")))?;
+            let acl_set: Option<i64> = row
+                .get(1)
+                .map_err(|e| crate::Error::Query(format!("lexical row: {e}")))?;
+            let score: f64 = row
+                .get(2)
+                .map_err(|e| crate::Error::Query(format!("lexical row: {e}")))?;
+            if view.permits(acl_set) {
+                if let Ok(u) = Uuid::parse_str(&id) {
+                    out.hits.push((u, -score as f32));
+                }
+                if out.hits.len() >= limit {
+                    break;
+                }
+            }
+            if out.examined >= max_examined {
+                out.ceiling_reached = true;
+                break;
+            }
+        }
+        if out.ceiling_reached && out.hits.len() < limit {
+            metrics::counter!("ecphoria_lexical_acl_ceiling_total").increment(1);
+            tracing::warn!(
+                examined = out.examined,
+                found = out.hits.len(),
+                wanted = limit,
+                "lexical ACL enumeration hit its examined-rows ceiling; recall for this caller \
+                 may be incomplete (raise memory.cognition.retrieval_lexical_max_examined)"
+            );
+        } else {
+            out.ceiling_reached = false;
+        }
+        Ok(out)
     }
 }
 
@@ -335,27 +546,87 @@ mod tests {
         LexicalIndex::in_memory().expect("index")
     }
 
+    /// Index a plain (unrestricted, facet-less) memory.
+    trait Put {
+        fn put(
+            &self,
+            id: Uuid,
+            scope: &str,
+            project: Option<&str>,
+            subject: Option<&str>,
+            body: &str,
+        );
+        fn put_acl(
+            &self,
+            id: Uuid,
+            acl_set: Option<i64>,
+            facets: DocFacets,
+            subject: &str,
+            body: &str,
+        );
+    }
+
+    impl Put for LexicalIndex {
+        fn put(
+            &self,
+            id: Uuid,
+            scope: &str,
+            project: Option<&str>,
+            subject: Option<&str>,
+            body: &str,
+        ) {
+            self.upsert(&LexicalEntry {
+                id,
+                scope_key: scope.into(),
+                project: project.map(str::to_string),
+                subject: subject.map(str::to_string),
+                content: body.into(),
+                acl_set: None,
+                facets: DocFacets::default(),
+            })
+            .unwrap();
+        }
+
+        fn put_acl(
+            &self,
+            id: Uuid,
+            acl_set: Option<i64>,
+            facets: DocFacets,
+            subject: &str,
+            body: &str,
+        ) {
+            self.upsert(&LexicalEntry {
+                id,
+                scope_key: "t".into(),
+                project: Some("kb".into()),
+                subject: Some(subject.into()),
+                content: body.into(),
+                acl_set,
+                facets,
+            })
+            .unwrap();
+        }
+    }
+
     #[test]
     fn indexes_and_ranks_by_relevance() {
         let ix = idx();
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
-        ix.upsert(
+        ix.put(
             a,
             "t",
             None,
             Some("adr-002"),
             "USearch was chosen over pgvector for the index",
-        )
-        .unwrap();
-        ix.upsert(
+        );
+        ix.put(
             b,
             "t",
             None,
             Some("readme"),
             "A general overview of the project",
-        )
-        .unwrap();
+        );
         let hits = ix
             .search("t", None, "why usearch over pgvector", 10)
             .unwrap();
@@ -369,22 +640,20 @@ mod tests {
         let ix = idx();
         let target = Uuid::new_v4();
         let decoy = Uuid::new_v4();
-        ix.upsert(
+        ix.put(
             target,
             "t",
             None,
             None,
             "Set ECPHORIA_STORAGE__DATA_DIR to change the data directory",
-        )
-        .unwrap();
-        ix.upsert(
+        );
+        ix.put(
             decoy,
             "t",
             None,
             None,
             "The storage engine writes data to a directory on disk",
-        )
-        .unwrap();
+        );
         let hits = ix
             .search("t", None, "ECPHORIA_STORAGE__DATA_DIR", 10)
             .unwrap();
@@ -402,10 +671,8 @@ mod tests {
     fn scope_partitions_are_isolated() {
         let ix = idx();
         let mine = Uuid::new_v4();
-        ix.upsert(mine, "tenant-a", None, None, "shared secret plan")
-            .unwrap();
-        ix.upsert(Uuid::new_v4(), "tenant-b", None, None, "shared secret plan")
-            .unwrap();
+        ix.put(mine, "tenant-a", None, None, "shared secret plan");
+        ix.put(Uuid::new_v4(), "tenant-b", None, None, "shared secret plan");
         let hits = ix
             .search("tenant-a", None, "shared secret plan", 10)
             .unwrap();
@@ -417,9 +684,8 @@ mod tests {
     fn upsert_replaces_rather_than_duplicates() {
         let ix = idx();
         let id = Uuid::new_v4();
-        ix.upsert(id, "t", None, None, "the original body").unwrap();
-        ix.upsert(id, "t", None, None, "a completely rewritten body")
-            .unwrap();
+        ix.put(id, "t", None, None, "the original body");
+        ix.put(id, "t", None, None, "a completely rewritten body");
         assert_eq!(ix.len(), 1);
         assert!(ix.search("t", None, "original", 10).unwrap().is_empty());
         assert_eq!(ix.search("t", None, "rewritten", 10).unwrap().len(), 1);
@@ -429,13 +695,12 @@ mod tests {
     fn remove_and_clear() {
         let ix = idx();
         let id = Uuid::new_v4();
-        ix.upsert(id, "t", None, None, "transient note").unwrap();
+        ix.put(id, "t", None, None, "transient note");
         ix.remove(id).unwrap();
         assert!(ix.is_empty());
         assert!(ix.search("t", None, "transient", 10).unwrap().is_empty());
 
-        ix.upsert(Uuid::new_v4(), "t", None, None, "another note")
-            .unwrap();
+        ix.put(Uuid::new_v4(), "t", None, None, "another note");
         ix.clear().unwrap();
         assert!(ix.is_empty());
     }
@@ -445,8 +710,7 @@ mod tests {
         // FTS5 would otherwise parse these as syntax and error or mis-rank.
         let ix = idx();
         let id = Uuid::new_v4();
-        ix.upsert(id, "t", None, None, "the release notes mention a fix")
-            .unwrap();
+        ix.put(id, "t", None, None, "the release notes mention a fix");
         for q in [
             "release OR notes",
             "release AND notes",
@@ -466,8 +730,7 @@ mod tests {
     #[test]
     fn empty_and_stopword_only_queries_return_nothing() {
         let ix = idx();
-        ix.upsert(Uuid::new_v4(), "t", None, None, "some content")
-            .unwrap();
+        ix.put(Uuid::new_v4(), "t", None, None, "some content");
         assert!(ix.search("t", None, "", 10).unwrap().is_empty());
         assert!(ix.search("t", None, "   ", 10).unwrap().is_empty());
         assert!(ix.search("t", None, "the a of and", 10).unwrap().is_empty());
@@ -481,23 +744,21 @@ mod tests {
         // enough newer memories existed. Here the needle is indexed *first*, then buried.
         let ix = idx();
         let needle = Uuid::new_v4();
-        ix.upsert(
+        ix.put(
             needle,
             "t",
             None,
             Some("adr-007"),
             "we adopted quorum leases for shard handoff",
-        )
-        .unwrap();
+        );
         for i in 0..5_000 {
-            ix.upsert(
+            ix.put(
                 Uuid::new_v4(),
                 "t",
                 None,
                 None,
                 &format!("routine background compaction completed for partition {i}"),
-            )
-            .unwrap();
+            );
         }
         let hits = ix
             .search("t", None, "quorum leases shard handoff", 10)
@@ -506,5 +767,289 @@ mod tests {
             hits[0].0, needle,
             "buried document is still rank 1 among 5001"
         );
+    }
+
+    fn set(ids: &[i64]) -> AclView {
+        AclView::Allowed(ids.iter().copied().collect())
+    }
+
+    #[test]
+    fn acl_is_enforced_while_enumerating_and_never_starves_the_result() {
+        // 300 better-ranked documents the caller may NOT see, then 5 it may. A top-k-then-filter
+        // (k = 5) would return nothing; enumeration continues past the denied rows.
+        let ix = idx();
+        for i in 0..300 {
+            ix.put_acl(
+                Uuid::new_v4(),
+                Some(99),
+                DocFacets::default(),
+                &format!("secret/{i}"),
+                "quorum quorum quorum quorum lease handoff",
+            );
+        }
+        let mine: Vec<Uuid> = (0..5).map(|_| Uuid::new_v4()).collect();
+        for (i, id) in mine.iter().enumerate() {
+            ix.put_acl(
+                *id,
+                Some(1),
+                DocFacets::default(),
+                &format!("mine/{i}"),
+                "quorum lease handoff padding words to rank lower than the secret ones",
+            );
+        }
+        let open = Uuid::new_v4();
+        ix.put_acl(
+            open,
+            None,
+            DocFacets::default(),
+            "open/0",
+            "quorum lease handoff open page",
+        );
+
+        let f = SearchFilter::default();
+        // Rust-side path (set list above the pushdown threshold) and SQL-side path agree.
+        let mut big: Vec<i64> = (1000..1000 + ACL_SQL_PUSHDOWN_MAX as i64 + 10).collect();
+        big.push(1);
+        for view in [set(&[1]), set(&big)] {
+            let r = ix
+                .search_filtered("t", &f, &view, "quorum lease handoff", 6, 10_000)
+                .unwrap();
+            let ids: std::collections::HashSet<Uuid> = r.hits.iter().map(|h| h.0).collect();
+            assert_eq!(r.hits.len(), 6, "5 permitted + 1 unrestricted: {r:?}");
+            assert!(mine.iter().all(|m| ids.contains(m)) && ids.contains(&open));
+            assert!(!r.ceiling_reached);
+        }
+        // Unrestricted-only caller sees exactly the one open page.
+        let r = ix
+            .search_filtered(
+                "t",
+                &f,
+                &AclView::unrestricted_only(),
+                "quorum lease handoff",
+                6,
+                10_000,
+            )
+            .unwrap();
+        assert_eq!(r.hits.iter().map(|h| h.0).collect::<Vec<_>>(), vec![open]);
+        // Bypass sees all of them (limit applies).
+        let r = ix
+            .search_filtered(
+                "t",
+                &f,
+                &AclView::Bypass,
+                "quorum lease handoff",
+                400,
+                10_000,
+            )
+            .unwrap();
+        assert_eq!(r.hits.len(), 306);
+    }
+
+    #[test]
+    fn examined_rows_ceiling_stops_the_enumeration_and_says_so() {
+        let ix = idx();
+        for i in 0..50 {
+            ix.put_acl(
+                Uuid::new_v4(),
+                Some(99),
+                DocFacets::default(),
+                &format!("secret/{i}"),
+                "ceiling ceiling ceiling probe",
+            );
+        }
+        ix.put_acl(
+            Uuid::new_v4(),
+            None,
+            DocFacets::default(),
+            "open/0",
+            "ceiling probe low rank text",
+        );
+        let f = SearchFilter::default();
+        // Rust-side filtering (big set list) so denied rows are actually read and counted.
+        let big: Vec<i64> = (1000..1000 + ACL_SQL_PUSHDOWN_MAX as i64 + 1).collect();
+        let r = ix
+            .search_filtered("t", &f, &set(&big), "ceiling probe", 5, 20)
+            .unwrap();
+        assert!(
+            r.ceiling_reached,
+            "the open page ranks below 50 denied rows"
+        );
+        assert_eq!(r.examined, 20);
+        assert!(r.hits.is_empty());
+        // With a high enough ceiling it is found.
+        let r = ix
+            .search_filtered("t", &f, &set(&big), "ceiling probe", 5, 1000)
+            .unwrap();
+        assert!(!r.ceiling_reached);
+        assert_eq!(r.hits.len(), 1);
+    }
+
+    #[test]
+    fn facets_project_and_path_are_filtered_in_sql() {
+        use chrono::TimeZone;
+        let ix = idx();
+        let t = |d: u32| chrono::Utc.with_ymd_and_hms(2026, 11, d, 0, 0, 0).unwrap();
+        let facets = |src: &str, c: &str, lang: &str, d: u32| DocFacets {
+            source: Some(src.into()),
+            container: Some(c.into()),
+            lang: Some(lang.into()),
+            modified_at: Some(t(d)),
+        };
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let c = Uuid::new_v4();
+        ix.put_acl(
+            a,
+            None,
+            facets("confluence", "ENG", "fr", 10),
+            "confluence/h/ENG/1#Intro",
+            "rollback runbook",
+        );
+        ix.put_acl(
+            b,
+            None,
+            facets("sharepoint", "OPS", "en", 20),
+            "sharepoint/s/d/2#Intro",
+            "rollback runbook",
+        );
+        ix.put_acl(c, None, DocFacets::default(), "plain", "rollback runbook");
+        let f = |mut f: SearchFilter| {
+            f.project = Some("kb".into());
+            f
+        };
+        let run = |flt: SearchFilter| -> Vec<Uuid> {
+            let mut v: Vec<Uuid> = ix
+                .search_filtered("t", &flt, &AclView::Bypass, "rollback runbook", 10, 1000)
+                .unwrap()
+                .hits
+                .into_iter()
+                .map(|h| h.0)
+                .collect();
+            v.sort();
+            v
+        };
+        let sorted = |mut v: Vec<Uuid>| {
+            v.sort();
+            v
+        };
+        assert_eq!(run(f(SearchFilter::default())), sorted(vec![a, b, c]));
+        assert_eq!(
+            run(SearchFilter {
+                project: Some("other".into()),
+                ..Default::default()
+            }),
+            Vec::<Uuid>::new()
+        );
+        assert_eq!(
+            run(f(SearchFilter {
+                sources: vec!["confluence".into()],
+                ..Default::default()
+            })),
+            vec![a]
+        );
+        assert_eq!(
+            run(f(SearchFilter {
+                containers: vec!["OPS".into(), "ENG".into()],
+                ..Default::default()
+            })),
+            sorted(vec![a, b])
+        );
+        assert_eq!(
+            run(f(SearchFilter {
+                langs: vec!["en".into()],
+                ..Default::default()
+            })),
+            vec![b]
+        );
+        assert_eq!(
+            run(f(SearchFilter {
+                modified_after: Some(t(10)),
+                ..Default::default()
+            })),
+            sorted(vec![a, b])
+        );
+        assert_eq!(
+            run(f(SearchFilter {
+                modified_after: Some(t(11)),
+                modified_before: Some(t(21)),
+                ..Default::default()
+            })),
+            vec![b]
+        );
+        assert_eq!(
+            run(f(SearchFilter {
+                modified_before: Some(t(10)),
+                ..Default::default()
+            })),
+            Vec::<Uuid>::new()
+        );
+        assert_eq!(
+            run(f(SearchFilter {
+                path_prefix: Some("confluence/h/ENG/".into()),
+                ..Default::default()
+            })),
+            vec![a]
+        );
+        assert_eq!(
+            run(f(SearchFilter {
+                path_prefix: Some("Intro".into()),
+                ..Default::default()
+            })),
+            Vec::<Uuid>::new()
+        );
+    }
+
+    #[test]
+    fn set_acl_changes_visibility_without_reindexing_text() {
+        let ix = idx();
+        let id = Uuid::new_v4();
+        ix.put_acl(id, Some(5), DocFacets::default(), "d/1", "needle haystack");
+        let f = SearchFilter::default();
+        let hit = |view: &AclView| {
+            ix.search_filtered("t", &f, view, "needle", 5, 100)
+                .unwrap()
+                .hits
+                .len()
+        };
+        assert_eq!(hit(&AclView::unrestricted_only()), 0);
+        assert!(ix.set_acl(id, None).unwrap());
+        assert_eq!(hit(&AclView::unrestricted_only()), 1);
+        assert!(!ix.set_acl(Uuid::new_v4(), None).unwrap());
+    }
+
+    #[test]
+    fn an_index_written_by_the_previous_layout_is_dropped_and_flagged_for_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.fts.sqlite");
+        {
+            // The layout before ACLs: three columns, no user_version.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE mem_docs (rowid INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+                                        scope TEXT NOT NULL, project TEXT);
+                 CREATE VIRTUAL TABLE mem_fts USING fts5(subject, content,
+                                        tokenize = \"porter unicode61 tokenchars '-_.'\");
+                 INSERT INTO mem_docs(id, scope, project) VALUES('3f1c8f0e-0000-4000-8000-000000000001','t',NULL);
+                 INSERT INTO mem_fts(rowid, subject, content) VALUES(1, '', 'legacy secret text');",
+            )
+            .unwrap();
+        }
+        let ix = LexicalIndex::open(&path).unwrap();
+        assert!(ix.was_migrated(), "an outdated layout must be reported");
+        assert!(
+            ix.is_empty(),
+            "stale entries (no ACL column) are not trusted"
+        );
+        // The new columns exist and work.
+        let id = Uuid::new_v4();
+        ix.put_acl(id, Some(3), DocFacets::default(), "d", "fresh text");
+        assert_eq!(ix.len(), 1);
+        drop(ix);
+        // A second open of the current layout is not a migration.
+        let ix = LexicalIndex::open(&path).unwrap();
+        assert!(!ix.was_migrated());
+        assert_eq!(ix.len(), 1);
+        // A brand-new file is not one either.
+        assert!(!LexicalIndex::in_memory().unwrap().was_migrated());
     }
 }

@@ -7,7 +7,10 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+use ecphoria_core::memory::acl::AclView;
 use ecphoria_core::EcphoriaEngine;
+
+use crate::auth::principals::{resolve_view, sql_view, PrincipalsHeader};
 
 use super::models::*;
 
@@ -422,9 +425,15 @@ pub async fn query(
     let tenant = auth
         .as_ref()
         .and_then(|Extension(ctx)| ctx.tenant_id.clone());
+    // SQL cannot assert principals: a non-admin sees only rows without an ACL.
+    let view = sql_view(auth.as_ref().map(|Extension(c)| c));
     let query_result = match tenant {
-        Some(t) => engine.query_sql_for_tenant(&req.sql, &t).await,
-        None => engine.query_sql(&req.sql).await,
+        Some(t) => {
+            engine
+                .query_sql_for_tenant_with_view(&req.sql, &t, &view)
+                .await
+        }
+        None => engine.query_sql_with_view(&req.sql, &view).await,
     };
 
     let result = match query_result {
@@ -950,7 +959,11 @@ pub async fn create_tenant(
         agent_id: None,
         session_id: None,
     };
-    let existing = engine.memory_all(&scope, 1).await.unwrap_or_default();
+    // Existence check only (the answer is one boolean): an internal look-up, so it bypasses ACLs.
+    let existing = engine
+        .memory_all_with_view(&scope, 1, &AclView::Bypass)
+        .await
+        .unwrap_or_default();
     api_ok(serde_json::json!({
         "tenant": name,
         "created": existing.is_empty(),
@@ -1715,6 +1728,66 @@ pub async fn tenant_header_layer(
 /// (legacy unscoped caller). A memory id is a global handle; without this a caller holding one
 /// admin key for many tenants could act on any tenant's memory by id. An id owned by another
 /// tenant reads as "not found" downstream, never as "forbidden", so existence does not leak.
+/// The caller's [`AclView`] over `tenant`'s memories — the gateway's one visibility rule
+/// ([`resolve_view`]) with its refusal rendered as a response. Every memory read in this module
+/// goes through here.
+#[allow(clippy::result_large_err)] // `Response` is what every handler returns on refusal.
+pub(crate) fn view_of(
+    engine: &EcphoriaEngine,
+    auth: &Option<Extension<crate::auth::middleware::AuthContext>>,
+    tenant: &str,
+    header: &PrincipalsHeader,
+    body: Option<&[String]>,
+) -> Result<AclView, Response> {
+    resolve_view(
+        engine,
+        auth.as_ref().map(|Extension(c)| c),
+        tenant,
+        header.as_deref(),
+        body,
+    )
+    .map_err(|e| api_error(e.status(), e.code(), e.to_string()))
+}
+
+/// [`view_of`] for a request that names a memory by id and may carry no tenant (auth disabled, no
+/// header): the tenant is then the row's own, found with an internal look-up whose result is
+/// never returned. A row that does not exist resolves to the strictest view — the read that
+/// follows answers 404 either way.
+#[allow(clippy::result_large_err)] // `Response` is what every handler returns on refusal.
+pub(crate) async fn view_for_memory(
+    engine: &EcphoriaEngine,
+    auth: &Option<Extension<crate::auth::middleware::AuthContext>>,
+    tenant: Option<&str>,
+    id: uuid::Uuid,
+    header: &PrincipalsHeader,
+) -> Result<AclView, Response> {
+    crate::auth::principals::resolve_view_for_memory(
+        engine,
+        auth.as_ref().map(|Extension(c)| c),
+        tenant,
+        id,
+        header.as_deref(),
+        None,
+    )
+    .await
+    .map_err(|e| api_error(e.status(), e.code(), e.to_string()))
+}
+
+/// A memory as echoed back to the caller that touched it. A caller whose view does not permit the
+/// row may still mutate it by id (a writer deletes what it cannot read), but gets no content and
+/// no ACL back — only the id. A permitted row is echoed with its ACL cleared unless the caller
+/// bypasses ACLs.
+pub(crate) fn echo_memory(
+    view: &AclView,
+    mut m: ecphoria_core::memory::cognition::Memory,
+) -> serde_json::Value {
+    if !view.permits_acl(m.acl.as_deref()) {
+        return serde_json::json!({ "id": m.id });
+    }
+    crate::auth::principals::scrub_memory(view, &mut m);
+    serde_json::to_value(m).unwrap_or_default()
+}
+
 pub(crate) fn effective_tenant(
     auth: &Option<Extension<crate::auth::middleware::AuthContext>>,
     header: &Option<Extension<TenantHeader>>,
@@ -2041,6 +2114,7 @@ pub(crate) fn parse_as_of(s: Option<&str>) -> Option<chrono::DateTime<chrono::Ut
 pub async fn graph_centrality(
     State(engine): State<Arc<EcphoriaEngine>>,
     auth: Option<Extension<crate::auth::middleware::AuthContext>>,
+    principals: PrincipalsHeader,
     axum::extract::Query(q): axum::extract::Query<GraphAnalyticsQuery>,
 ) -> Response {
     metrics::counter!("ecphoria_rest_requests_total", "endpoint" => "graph_centrality")
@@ -2049,8 +2123,12 @@ pub async fn graph_centrality(
         .as_ref()
         .and_then(|Extension(c)| c.tenant_id.clone())
         .unwrap_or_else(|| "default".into());
+    let view = match view_of(&engine, &auth, &tenant, &principals, None) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     match engine
-        .graph_centrality(&tenant, parse_as_of(q.as_of.as_deref()))
+        .graph_centrality_with_view(&tenant, parse_as_of(q.as_of.as_deref()), &view)
         .await
     {
         Ok(mut nodes) => {
@@ -2073,6 +2151,7 @@ pub async fn graph_centrality(
 pub async fn graph_path(
     State(engine): State<Arc<EcphoriaEngine>>,
     auth: Option<Extension<crate::auth::middleware::AuthContext>>,
+    principals: PrincipalsHeader,
     axum::extract::Query(q): axum::extract::Query<GraphPathQuery>,
 ) -> Response {
     metrics::counter!("ecphoria_rest_requests_total", "endpoint" => "graph_path").increment(1);
@@ -2080,8 +2159,18 @@ pub async fn graph_path(
         .as_ref()
         .and_then(|Extension(c)| c.tenant_id.clone())
         .unwrap_or_else(|| "default".into());
+    let view = match view_of(&engine, &auth, &tenant, &principals, None) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     match engine
-        .graph_path(&tenant, &q.src, &q.dst, parse_as_of(q.as_of.as_deref()))
+        .graph_path_with_view(
+            &tenant,
+            &q.src,
+            &q.dst,
+            parse_as_of(q.as_of.as_deref()),
+            &view,
+        )
         .await
     {
         Ok(path) => api_ok(serde_json::json!({
@@ -2102,6 +2191,7 @@ pub async fn graph_path(
 pub async fn graph_communities(
     State(engine): State<Arc<EcphoriaEngine>>,
     auth: Option<Extension<crate::auth::middleware::AuthContext>>,
+    principals: PrincipalsHeader,
     axum::extract::Query(q): axum::extract::Query<GraphAnalyticsQuery>,
 ) -> Response {
     metrics::counter!("ecphoria_rest_requests_total", "endpoint" => "graph_communities")
@@ -2110,8 +2200,12 @@ pub async fn graph_communities(
         .as_ref()
         .and_then(|Extension(c)| c.tenant_id.clone())
         .unwrap_or_else(|| "default".into());
+    let view = match view_of(&engine, &auth, &tenant, &principals, None) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     match engine
-        .graph_communities(&tenant, parse_as_of(q.as_of.as_deref()))
+        .graph_communities_with_view(&tenant, parse_as_of(q.as_of.as_deref()), &view)
         .await
     {
         Ok(comms) => api_ok(serde_json::json!({ "communities": comms, "count": comms.len() })),
@@ -2213,6 +2307,7 @@ pub async fn attachment_upload(
 pub async fn attachment_search_image(
     State(engine): State<Arc<EcphoriaEngine>>,
     auth: Option<Extension<crate::auth::middleware::AuthContext>>,
+    principals: PrincipalsHeader,
     axum::extract::Query(q): axum::extract::Query<AttachmentListQuery>,
     body: axum::body::Bytes,
 ) -> Response {
@@ -2222,6 +2317,10 @@ pub async fn attachment_search_image(
         .as_ref()
         .and_then(|Extension(c)| c.tenant_id.clone())
         .unwrap_or_else(|| "default".into());
+    let view = match view_of(&engine, &auth, &tenant, &principals, None) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     if body.is_empty() {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -2230,7 +2329,7 @@ pub async fn attachment_search_image(
         );
     }
     match engine
-        .attachment_search_image(&tenant, &body, q.limit.unwrap_or(10))
+        .attachment_search_image_with_view(&tenant, &body, q.limit.unwrap_or(10), &view)
         .await
     {
         Ok(items) => api_ok(serde_json::json!({ "attachments": items, "count": items.len() })),
@@ -2301,6 +2400,7 @@ fn cd_filename(name: &str) -> String {
 pub async fn attachment_download(
     State(engine): State<Arc<EcphoriaEngine>>,
     auth: Option<Extension<crate::auth::middleware::AuthContext>>,
+    principals: PrincipalsHeader,
     Path(id): Path<String>,
 ) -> Response {
     metrics::counter!("ecphoria_rest_requests_total", "endpoint" => "attachment_download")
@@ -2309,6 +2409,10 @@ pub async fn attachment_download(
         .as_ref()
         .and_then(|Extension(c)| c.tenant_id.clone())
         .unwrap_or_else(|| "default".into());
+    let view = match view_of(&engine, &auth, &tenant, &principals, None) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     let Ok(uuid) = uuid::Uuid::parse_str(&id) else {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -2316,7 +2420,7 @@ pub async fn attachment_download(
             "invalid attachment id".into(),
         );
     };
-    match engine.attachment_get(&tenant, uuid).await {
+    match engine.attachment_get_with_view(&tenant, uuid, &view).await {
         Ok(Some((meta, bytes))) => {
             use axum::http::header;
             let (served_ct, inline) = safe_download_content_type(&meta.content_type);
@@ -2368,6 +2472,7 @@ pub async fn attachment_download(
 pub async fn attachment_list(
     State(engine): State<Arc<EcphoriaEngine>>,
     auth: Option<Extension<crate::auth::middleware::AuthContext>>,
+    principals: PrincipalsHeader,
     axum::extract::Query(q): axum::extract::Query<AttachmentListQuery>,
 ) -> Response {
     metrics::counter!("ecphoria_rest_requests_total", "endpoint" => "attachment_list").increment(1);
@@ -2375,12 +2480,16 @@ pub async fn attachment_list(
         .as_ref()
         .and_then(|Extension(c)| c.tenant_id.clone())
         .unwrap_or_else(|| "default".into());
+    let view = match view_of(&engine, &auth, &tenant, &principals, None) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     let memory_id = q
         .memory_id
         .as_deref()
         .and_then(|s| uuid::Uuid::parse_str(s).ok());
     match engine
-        .attachment_list(&tenant, memory_id, q.limit.unwrap_or(100))
+        .attachment_list_with_view(&tenant, memory_id, q.limit.unwrap_or(100), &view)
         .await
     {
         Ok(items) => api_ok(serde_json::json!({ "attachments": items, "count": items.len() })),
@@ -2431,6 +2540,7 @@ pub async fn attachment_delete(
 pub async fn memory_graph(
     State(engine): State<Arc<EcphoriaEngine>>,
     auth: Option<Extension<crate::auth::middleware::AuthContext>>,
+    principals: PrincipalsHeader,
     axum::extract::Query(params): axum::extract::Query<MemoryGraphQuery>,
 ) -> Response {
     metrics::counter!("ecphoria_rest_requests_total", "endpoint" => "memory_graph").increment(1);
@@ -2438,16 +2548,20 @@ pub async fn memory_graph(
         .as_ref()
         .and_then(|Extension(c)| c.tenant_id.clone())
         .unwrap_or_else(|| "default".into());
+    let view = match view_of(&engine, &auth, &tenant, &principals, None) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
     let limit = params.limit.unwrap_or(50);
     let result = match params.depth {
         Some(d) if d > 1 => {
             engine
-                .memory_subgraph(&tenant, &params.entity, d, limit)
+                .memory_subgraph_with_view(&tenant, &params.entity, d, limit, &view)
                 .await
         }
         _ => {
             engine
-                .memory_neighbors(&tenant, &params.entity, limit)
+                .memory_neighbors_with_view(&tenant, &params.entity, limit, &view)
                 .await
         }
     };
@@ -2520,11 +2634,27 @@ pub async fn schema_agents(
 pub async fn schema_memory_scopes(
     State(engine): State<Arc<EcphoriaEngine>>,
     auth: Option<Extension<crate::auth::middleware::AuthContext>>,
+    principals: PrincipalsHeader,
 ) -> Response {
     metrics::counter!("ecphoria_rest_requests_total", "endpoint" => "schema_memory_scopes")
         .increment(1);
     let tenant = auth.as_ref().and_then(|Extension(c)| c.tenant_id.clone());
-    match engine.memory_scopes(tenant.as_deref()).await {
+    // Counts of restricted rows are a leak too: count what the view permits. With no tenant (an
+    // unscoped caller) the tenant of the view is unknown, so only admins/dev see everything.
+    let view = match view_of(
+        &engine,
+        &auth,
+        tenant.as_deref().unwrap_or("default"),
+        &principals,
+        None,
+    ) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match engine
+        .memory_scopes_with_view(tenant.as_deref(), &view)
+        .await
+    {
         Ok(scopes) => api_ok(serde_json::json!({ "count": scopes.len(), "scopes": scopes })),
         Err(e) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2540,16 +2670,30 @@ pub async fn schema_memory_scopes(
 pub async fn memory_watch(
     State(engine): State<Arc<EcphoriaEngine>>,
     auth: Option<Extension<crate::auth::middleware::AuthContext>>,
+    principals: PrincipalsHeader,
     ws: WebSocketUpgrade,
 ) -> Response {
     let tenant = auth.as_ref().and_then(|Extension(c)| c.tenant_id.clone());
-    ws.on_upgrade(move |socket| handle_memory_ws(socket, engine, tenant))
+    // Refuse a principals assertion this role may not make before upgrading, not mid-stream.
+    if let Err(r) = view_of(
+        &engine,
+        &auth,
+        tenant.as_deref().unwrap_or("default"),
+        &principals,
+        None,
+    ) {
+        return r;
+    }
+    let caller = auth.map(|Extension(c)| c);
+    ws.on_upgrade(move |socket| handle_memory_ws(socket, engine, tenant, caller, principals))
 }
 
 async fn handle_memory_ws(
     mut socket: WebSocket,
     engine: Arc<EcphoriaEngine>,
     tenant: Option<String>,
+    caller: Option<crate::auth::middleware::AuthContext>,
+    principals: PrincipalsHeader,
 ) {
     let mut rx = engine.memory_subscribe();
     loop {
@@ -2558,7 +2702,9 @@ async fn handle_memory_ws(
                 match result {
                     Ok(change) => {
                         // Tenant isolation: only forward this tenant's changes (all, when unscoped).
-                        if tenant.as_deref().is_none_or(|t| t == change.tenant_id) {
+                        if tenant.as_deref().is_none_or(|t| t == change.tenant_id)
+                            && change_visible(&engine, caller.as_ref(), &principals, &change).await
+                        {
                             let msg = serde_json::to_string(&change).unwrap_or_default();
                             if socket.send(Message::Text(msg.into())).await.is_err() {
                                 break; // client disconnected
@@ -2579,6 +2725,35 @@ async fn handle_memory_ws(
             }
         }
     }
+}
+
+/// May this caller learn that `change` happened? A change names a memory (its id, subject and
+/// user), so one on a row the caller's view does not permit is dropped — the stream is a read path
+/// like any other. A change whose row can no longer be found is dropped too (fail closed).
+pub(crate) async fn change_visible(
+    engine: &EcphoriaEngine,
+    caller: Option<&crate::auth::middleware::AuthContext>,
+    principals: &PrincipalsHeader,
+    change: &ecphoria_core::engine::MemoryChange,
+) -> bool {
+    let Ok(view) = resolve_view(
+        engine,
+        caller,
+        &change.tenant_id,
+        principals.as_deref(),
+        None,
+    ) else {
+        return false;
+    };
+    if view.is_bypass() {
+        return true;
+    }
+    matches!(
+        engine
+            .memory_get_with_view(change.id, Some(&change.tenant_id), &view)
+            .await,
+        Ok(Some(_))
+    )
 }
 
 async fn handle_state_ws(mut socket: WebSocket, engine: Arc<EcphoriaEngine>, agent_id: String) {

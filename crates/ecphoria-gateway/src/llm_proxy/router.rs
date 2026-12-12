@@ -371,9 +371,20 @@ async fn build_rag_context(
     // Recent episodic events (tenant-scoped).
     const RECENT_EVENTS_SQL: &str =
         "SELECT source, event_type, payload, ts FROM episodic ORDER BY ts DESC LIMIT 5";
+    // The context is pasted into an LLM prompt, so it is built for an anonymous reader: rows
+    // without an ACL only (the proxy has no principals to assert).
+    let anonymous = ecphoria_core::memory::acl::AclView::unrestricted_only();
     let recent_events = match tenant {
-        Some(t) => engine.query_sql_for_tenant(RECENT_EVENTS_SQL, t).await,
-        None => engine.query_sql(RECENT_EVENTS_SQL).await,
+        Some(t) => {
+            engine
+                .query_sql_for_tenant_with_view(RECENT_EVENTS_SQL, t, &anonymous)
+                .await
+        }
+        None => {
+            engine
+                .query_sql_with_view(RECENT_EVENTS_SQL, &anonymous)
+                .await
+        }
     }
     .unwrap_or_default();
     let event_lines: Vec<String> = recent_events
@@ -400,7 +411,17 @@ async fn build_rag_context(
             agent_id: None,
             session_id: None,
         };
-        if let Ok(hits) = engine.memory_search(user_query, &scope, 5).await {
+        if let Ok(hits) = engine
+            .memory_search_with_view(
+                user_query,
+                &scope,
+                5,
+                &ecphoria_core::memory::acl::SearchFilter::default(),
+                None,
+                &anonymous,
+            )
+            .await
+        {
             let lines: Vec<String> = hits
                 .iter()
                 .map(|h| {

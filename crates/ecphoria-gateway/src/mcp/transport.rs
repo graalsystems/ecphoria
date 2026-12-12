@@ -20,9 +20,13 @@ use axum::{Extension, Json};
 use futures::stream::Stream;
 
 use crate::auth::middleware::AuthContext;
-use crate::rest::handlers::{effective_tenant, TenantHeader};
+use crate::auth::principals::{
+    resolve_view, resolve_view_for_memory, scrub_hits, scrub_memories, sql_view, PrincipalsHeader,
+};
+use crate::rest::handlers::{echo_added, echo_memory, effective_tenant, TenantHeader};
 use ecphoria_cluster::raft::types::{AppRequest, AppResponse};
 use ecphoria_cluster::ClusterCoordinator;
+use ecphoria_core::memory::acl::{AclView, SearchFilter};
 use ecphoria_core::memory::cognition::{MemoryInput, MemoryScope};
 use ecphoria_core::EcphoriaEngine;
 use tokio::sync::RwLock;
@@ -90,6 +94,7 @@ pub async fn handle_mcp(
     cluster: Option<Extension<Arc<RwLock<ClusterCoordinator>>>>,
     auth: Option<Extension<AuthContext>>,
     tenant_header: Option<Extension<TenantHeader>>,
+    principals: PrincipalsHeader,
     Json(req): Json<McpRequest>,
 ) -> Response {
     // A JSON-RPC notification (no `id`, e.g. `notifications/initialized`) gets no JSON-RPC
@@ -149,7 +154,11 @@ pub async fn handle_mcp(
                 .unwrap_or("");
             let args = req.params.get("arguments").cloned().unwrap_or_default();
             let coord = cluster.as_ref().map(|Extension(c)| c.clone());
-            match call_tool(&engine, coord, tenant.as_deref(), tool_name, &args).await {
+            let caller = Caller {
+                auth: auth.as_ref().map(|Extension(c)| c),
+                header: principals.as_deref(),
+            };
+            match call_tool_as(&engine, coord, tenant.as_deref(), &caller, tool_name, &args).await {
                 Ok(result) => McpResponse::success(
                     id,
                     serde_json::json!({
@@ -253,10 +262,82 @@ async fn mcp_cluster_write(
     })
 }
 
+/// Who is calling a tool: what the gateway knows from the request, handed to every tool so the
+/// view of the caller is resolved by the one rule ([`resolve_view`]) and not re-invented per tool.
+pub(crate) struct Caller<'a> {
+    /// The credential's role and tenant; `None` when auth is disabled (dev mode).
+    pub auth: Option<&'a AuthContext>,
+    /// The raw `X-Ecphoria-Principals` header, if the request carried one.
+    pub header: Option<&'a str>,
+}
+
+impl Caller<'_> {
+    /// The principals a tool call asserts in its arguments (`principals`: an array of strings).
+    fn arg_principals(args: &serde_json::Value) -> Result<Option<Vec<String>>, String> {
+        match args.get("principals") {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::Array(items)) => items
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| "'principals' must be an array of strings".to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(Some),
+            Some(_) => Err("'principals' must be an array of strings".to_string()),
+        }
+    }
+
+    /// The view over `tenant`'s memories for a tool call.
+    fn view(
+        &self,
+        engine: &EcphoriaEngine,
+        tenant: &str,
+        args: &serde_json::Value,
+    ) -> Result<AclView, String> {
+        let body = Self::arg_principals(args)?;
+        resolve_view(engine, self.auth, tenant, self.header, body.as_deref())
+            .map_err(|e| e.to_string())
+    }
+
+    /// The view for a tool that names one memory by id (the tenant may be unknown).
+    async fn view_for_id(
+        &self,
+        engine: &EcphoriaEngine,
+        tenant: Option<&str>,
+        id: uuid::Uuid,
+        args: &serde_json::Value,
+    ) -> Result<AclView, String> {
+        let body = Self::arg_principals(args)?;
+        resolve_view_for_memory(engine, self.auth, tenant, id, self.header, body.as_deref())
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Test entry point: a call with no credential and no principals (dev mode, an unrestricted
+/// caller). Production code always goes through [`call_tool_as`] with the request's [`Caller`].
+#[cfg(test)]
 async fn call_tool(
     engine: &EcphoriaEngine,
     cluster: Option<Arc<RwLock<ClusterCoordinator>>>,
     tenant: Option<&str>,
+    name: &str,
+    args: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let caller = Caller {
+        auth: None,
+        header: None,
+    };
+    call_tool_as(engine, cluster, tenant, &caller, name, args).await
+}
+
+async fn call_tool_as(
+    engine: &EcphoriaEngine,
+    cluster: Option<Arc<RwLock<ClusterCoordinator>>>,
+    tenant: Option<&str>,
+    caller: &Caller<'_>,
     name: &str,
     args: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
@@ -266,9 +347,11 @@ async fn call_tool(
                 .get("sql")
                 .and_then(|v| v.as_str())
                 .ok_or("missing 'sql' parameter")?;
+            // SQL cannot assert principals: non-admins read rows without an ACL.
+            let view = sql_view(caller.auth);
             let rows = match tenant {
-                Some(t) => engine.query_sql_for_tenant(sql, t).await,
-                None => engine.query_sql(sql).await,
+                Some(t) => engine.query_sql_for_tenant_with_view(sql, t, &view).await,
+                None => engine.query_sql_with_view(sql, &view).await,
             }
             .map_err(|e| e.to_string())?;
             let count = rows.len();
@@ -521,16 +604,18 @@ async fn call_tool(
                 acl: None,
                 facets: Default::default(),
             };
+            // A write that merges into a row the caller cannot read must not hand that row back.
+            let view = caller.view(engine, &input.scope.tenant_id, args)?;
             if let Some(coord) = &cluster {
                 // Run cognition on the leader, replicate the materialized rows through the log.
                 let (result, rows) = engine.memory_plan(input).await.map_err(|e| e.to_string())?;
                 mcp_cluster_write(coord, AppRequest::MemoryUpsert { rows }).await?;
-                return Ok(serde_json::to_value(result).unwrap_or_default());
+                return Ok(echo_added(&view, result));
             }
             engine
                 .memory_add(input)
                 .await
-                .map(|added| serde_json::to_value(added).unwrap_or_default())
+                .map(|added| echo_added(&view, added))
                 .map_err(|e| e.to_string())
         }
 
@@ -545,16 +630,19 @@ async fn call_tool(
                 .get("min_similarity")
                 .and_then(|v| v.as_f64())
                 .map(|f| f as f32);
+            let scope = scoped_for(args, tenant);
+            let view = caller.view(engine, &scope.tenant_id, args)?;
+            let filter = SearchFilter {
+                project: project.map(str::to_string),
+                ..Default::default()
+            };
             engine
-                .memory_search_filtered(
-                    query,
-                    &scoped_for(args, tenant),
-                    k,
-                    project,
-                    min_similarity,
-                )
+                .memory_search_with_view(query, &scope, k, &filter, min_similarity, &view)
                 .await
-                .map(|hits| serde_json::json!({"results": hits, "count": hits.len()}))
+                .map(|mut hits| {
+                    scrub_hits(&view, &mut hits);
+                    serde_json::json!({"results": hits, "count": hits.len()})
+                })
                 .map_err(|e| e.to_string())
         }
 
@@ -586,10 +674,13 @@ async fn call_tool(
                     _ => None,
                 },
             };
+            let scope = scoped_for(args, tenant);
+            let view = caller.view(engine, &scope.tenant_id, args)?;
             engine
-                .memory_list(&scoped_for(args, tenant), limit, offset, &filter)
+                .memory_list_with_view(&scope, limit, offset, &filter, &view)
                 .await
-                .map(|mems| {
+                .map(|mut mems| {
+                    scrub_memories(&view, &mut mems);
                     serde_json::json!({"memories": mems, "count": mems.len(), "limit": limit, "offset": offset})
                 })
                 .map_err(|e| e.to_string())
@@ -602,22 +693,24 @@ async fn call_tool(
                 .and_then(|v| v.as_str())
                 .ok_or("missing 'id' parameter")?;
             let uuid = uuid::Uuid::parse_str(id).map_err(|_| "invalid 'id'".to_string())?;
-            // Fetch tenant-scoped so a cross-tenant id reads as "not found".
-            let mem = match tenant {
-                Some(t) => engine.memory_get_scoped(uuid, t).await,
-                None => engine.memory_get(uuid).await,
-            }
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| "memory not found".to_string())?;
+            // Fetch tenant-scoped so a cross-tenant id — or a row this caller may not read — reads
+            // as "not found".
+            let view = caller.view_for_id(engine, tenant, uuid, args).await?;
+            let mem = engine
+                .memory_get_with_view(uuid, tenant, &view)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "memory not found".to_string())?;
             match mem.subject.clone() {
                 Some(subject) => engine
-                    .memory_history(&mem.scope, &subject)
+                    .memory_history_with_view(&mem.scope, &subject, &view)
                     .await
-                    .map(
-                        |h| serde_json::json!({"subject": subject, "history": h, "count": h.len()}),
-                    )
+                    .map(|mut h| {
+                        scrub_memories(&view, &mut h);
+                        serde_json::json!({"subject": subject, "history": h, "count": h.len()})
+                    })
                     .map_err(|e| e.to_string()),
-                None => Ok(serde_json::json!({"history": [mem], "count": 1})),
+                None => Ok(serde_json::json!({"history": [echo_memory(&view, mem)], "count": 1})),
             }
         }
 
@@ -631,8 +724,10 @@ async fn call_tool(
             if let Some(coord) = &cluster {
                 // Only replicate a delete for a memory the tenant actually owns.
                 if let Some(t) = tenant {
+                    // (Bypass: a writer may delete a row it cannot read; the look-up only
+                    // answers "is it this tenant's", never returns the row.)
                     if engine
-                        .memory_get_scoped(uuid, t)
+                        .memory_get_with_view(uuid, Some(t), &AclView::Bypass)
                         .await
                         .map_err(|e| e.to_string())?
                         .is_none()
@@ -683,6 +778,8 @@ async fn call_tool(
                     "provide at least one of content/importance/mem_type/metadata".to_string(),
                 );
             }
+            // A writer may correct a row it cannot read; it just gets no content back.
+            let view = caller.view_for_id(engine, tenant, uuid, args).await?;
             if let Some(coord) = &cluster {
                 // Materialize on the leader, replicate the row through the log (like add_memory).
                 let (updated, rows) = engine
@@ -691,18 +788,21 @@ async fn call_tool(
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| "memory not found".to_string())?;
                 mcp_cluster_write(coord, AppRequest::MemoryUpsert { rows }).await?;
-                return Ok(serde_json::to_value(updated).unwrap_or_default());
+                return Ok(echo_memory(&view, updated));
             }
             engine
                 .memory_update(uuid, patch, tenant)
                 .await
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| "memory not found".to_string())
-                .map(|m| serde_json::to_value(m).unwrap_or_default())
+                .map(|m| echo_memory(&view, m))
         }
 
         "memory_scopes" => engine
-            .memory_scopes(tenant)
+            .memory_scopes_with_view(
+                tenant,
+                &caller.view(engine, tenant.unwrap_or("default"), args)?,
+            )
             .await
             .map(|scopes| serde_json::json!({"scopes": scopes, "count": scopes.len()}))
             .map_err(|e| e.to_string()),
@@ -713,6 +813,7 @@ async fn call_tool(
                 .and_then(|v| v.as_str())
                 .ok_or("missing 'text' parameter")?;
             let scope = scoped_for(args, tenant);
+            let view = caller.view(engine, &scope.tenant_id, args)?;
             // Cluster mode: run extraction+cognition on the leader, replicate each distilled fact's
             // rows through the Raft log so followers converge (was previously a local-only write).
             if let Some(coord) = &cluster {
@@ -723,14 +824,17 @@ async fn call_tool(
                 let mut added = Vec::with_capacity(plans.len());
                 for (result, rows) in plans {
                     mcp_cluster_write(coord, AppRequest::MemoryUpsert { rows }).await?;
-                    added.push(result);
+                    added.push(echo_added(&view, result));
                 }
                 return Ok(serde_json::json!({"remembered": added.len(), "memories": added}));
             }
             engine
                 .memory_remember(text, &scope)
                 .await
-                .map(|added| serde_json::json!({"remembered": added.len(), "memories": added}))
+                .map(|added| {
+                    let added: Vec<_> = added.into_iter().map(|a| echo_added(&view, a)).collect();
+                    serde_json::json!({"remembered": added.len(), "memories": added})
+                })
                 .map_err(|e| e.to_string())
         }
 
@@ -810,12 +914,15 @@ async fn call_tool(
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
             let depth = args.get("depth").and_then(|v| v.as_u64()).unwrap_or(1);
             let t = tenant.unwrap_or("default");
+            let view = caller.view(engine, t, args)?;
             let edges = if depth > 1 {
                 engine
-                    .memory_subgraph(t, entity, depth as usize, limit)
+                    .memory_subgraph_with_view(t, entity, depth as usize, limit, &view)
                     .await
             } else {
-                engine.memory_neighbors(t, entity, limit).await
+                engine
+                    .memory_neighbors_with_view(t, entity, limit, &view)
+                    .await
             }
             .map_err(|e| e.to_string())?;
             Ok(serde_json::json!({ "entity": entity, "edges": edges, "count": edges.len() }))
@@ -828,19 +935,33 @@ async fn call_tool(
                 .and_then(|v| v.as_str())
                 .ok_or("missing 'id' parameter")?;
             let uuid = uuid::Uuid::parse_str(id).map_err(|_| "invalid 'id'".to_string())?;
+            let view = caller.view_for_id(engine, tenant, uuid, args).await?;
             engine
-                .memory_provenance(uuid, tenant)
+                .memory_provenance_with_view(uuid, tenant, &view)
                 .await
                 .map_err(|e| e.to_string())?
-                .map(|p| serde_json::to_value(p).unwrap_or_default())
+                .map(|mut p| {
+                    crate::auth::principals::scrub_memory(&view, &mut p.memory);
+                    scrub_memories(&view, &mut p.history);
+                    serde_json::to_value(p).unwrap_or_default()
+                })
                 .ok_or_else(|| "memory not found".to_string())
         }
 
-        "list_contradictions" => engine
-            .memory_contradictions(&scoped_for(args, tenant))
-            .await
-            .map(|g| serde_json::json!({ "contradictions": g, "count": g.len() }))
-            .map_err(|e| e.to_string()),
+        "list_contradictions" => {
+            let scope = scoped_for(args, tenant);
+            let view = caller.view(engine, &scope.tenant_id, args)?;
+            engine
+                .memory_contradictions_with_view(&scope, &view)
+                .await
+                .map(|mut g| {
+                    for group in &mut g {
+                        scrub_memories(&view, &mut group.memories);
+                    }
+                    serde_json::json!({ "contradictions": g, "count": g.len() })
+                })
+                .map_err(|e| e.to_string())
+        }
 
         "memory_feedback" => {
             let tenant = by_id_tenant(args, tenant);
@@ -881,8 +1002,10 @@ async fn call_tool(
 
         "graph_centrality" => {
             let as_of = parse_as_of_arg(args);
+            let t = tenant.unwrap_or("default");
+            let view = caller.view(engine, t, args)?;
             let mut nodes = engine
-                .graph_centrality(tenant.unwrap_or("default"), as_of)
+                .graph_centrality_with_view(t, as_of, &view)
                 .await
                 .map_err(|e| e.to_string())?;
             if let Some(l) = args.get("limit").and_then(|v| v.as_u64()) {
@@ -900,8 +1023,10 @@ async fn call_tool(
                 .get("dst")
                 .and_then(|v| v.as_str())
                 .ok_or("missing 'dst' parameter")?;
+            let t = tenant.unwrap_or("default");
+            let view = caller.view(engine, t, args)?;
             let path = engine
-                .graph_path(tenant.unwrap_or("default"), src, dst, parse_as_of_arg(args))
+                .graph_path_with_view(t, src, dst, parse_as_of_arg(args), &view)
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(
@@ -910,8 +1035,10 @@ async fn call_tool(
         }
 
         "graph_communities" => {
+            let t = tenant.unwrap_or("default");
+            let view = caller.view(engine, t, args)?;
             let comms = engine
-                .graph_communities(tenant.unwrap_or("default"), parse_as_of_arg(args))
+                .graph_communities_with_view(t, parse_as_of_arg(args), &view)
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(serde_json::json!({ "communities": comms, "count": comms.len() }))
@@ -949,7 +1076,15 @@ mod tests {
             method: "initialize".into(),
             params: serde_json::json!({}),
         };
-        let resp = handle_mcp(State(engine().await), None, None, None, Json(req)).await;
+        let resp = handle_mcp(
+            State(engine().await),
+            None,
+            None,
+            None,
+            PrincipalsHeader::default(),
+            Json(req),
+        )
+        .await;
         assert!(resp.headers().get("Mcp-Session-Id").is_some());
     }
 
@@ -961,7 +1096,15 @@ mod tests {
             method: "ping".into(),
             params: serde_json::json!({}),
         };
-        let resp = handle_mcp(State(engine().await), None, None, None, Json(req)).await;
+        let resp = handle_mcp(
+            State(engine().await),
+            None,
+            None,
+            None,
+            PrincipalsHeader::default(),
+            Json(req),
+        )
+        .await;
         assert!(resp.headers().get("Mcp-Session-Id").is_none());
     }
 

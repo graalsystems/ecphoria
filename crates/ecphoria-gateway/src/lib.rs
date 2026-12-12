@@ -14,3 +14,6 @@ pub mod server;
 
 pub use error::{Error, Result};
 pub use server::GatewayServer;
+
+#[cfg(test)]
+mod acl_leak_tests;
