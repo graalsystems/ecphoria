@@ -2806,6 +2806,17 @@ mod tests {
         serde_json::from_slice(&bytes).unwrap()
     }
 
+    /// A write that lost the leadership on the way is answered 503 (retry), never 500.
+    #[tokio::test]
+    async fn a_write_that_lost_the_leadership_is_a_retryable_503() {
+        let resp = cluster_write_error(ecphoria_cluster::Error::NotLeader(Some(3)));
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body_json(resp).await["error"]["code"], "NOT_LEADER");
+
+        let resp = cluster_write_error(ecphoria_cluster::Error::Raft("disk full".into()));
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
     fn shard_state(base_urls: Vec<String>) -> crate::cluster::shard_route::ShardRoutingState {
         crate::cluster::shard_route::ShardRoutingState {
             router: Arc::new(ecphoria_cluster::ShardRouter::new(base_urls.len(), 128)),

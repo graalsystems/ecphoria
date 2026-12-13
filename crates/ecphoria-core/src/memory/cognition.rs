@@ -835,6 +835,10 @@ pub struct MemoryStore {
     tenant_views_created: dashmap::DashSet<String>,
     /// Interned ACL sets (mirror of `memory_acl_sets`).
     acl: AclRegistry,
+    /// Rows written one at a time by [`Self::upsert_raw`] (each its own implicit transaction,
+    /// milliseconds apiece). A bulk path that shows up here is a bulk path that fell off the
+    /// batched write.
+    single_row_writes: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for MemoryStore {
@@ -899,6 +903,7 @@ impl MemoryStore {
             read_next: AtomicUsize::new(0),
             tenant_views_created: dashmap::DashSet::new(),
             acl: AclRegistry::new(),
+            single_row_writes: std::sync::atomic::AtomicU64::new(0),
         };
         store.reload_acl_sets()?;
         Ok(store)
@@ -1405,6 +1410,8 @@ impl MemoryStore {
         memory: &Memory,
         embedding: Option<&[f32]>,
     ) -> crate::Result<()> {
+        self.single_row_writes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let db = self.write_db.lock();
         let source_ids = if memory.source_event_ids.is_empty() {
             None
@@ -1460,6 +1467,12 @@ impl MemoryStore {
         )
         .map_err(|e| crate::Error::Ingest(format!("upsert memory: {e}")))?;
         Ok(())
+    }
+
+    /// How many rows [`Self::upsert_raw`] has written, one at a time, since this store opened.
+    pub fn single_row_writes(&self) -> u64 {
+        self.single_row_writes
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Insert-or-replace many memory rows in **one** transaction.

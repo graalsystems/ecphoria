@@ -25,6 +25,18 @@ pub struct ClusterCoordinator {
     raft_grpc_shutdown: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
+/// What a refused write becomes. A node that is no longer (or not yet) the leader says so with
+/// [`crate::Error::NotLeader`], which callers answer as a retryable error: the leadership can move
+/// between the moment a request is routed and the moment it is proposed.
+fn client_write_error(
+    e: openraft::error::RaftError<NodeId, openraft::error::ClientWriteError<NodeId, NodeInfo>>,
+) -> crate::Error {
+    match e.forward_to_leader::<NodeInfo>() {
+        Some(forward) => crate::Error::NotLeader(forward.leader_id),
+        None => crate::Error::Raft(format!("client_write failed: {e}")),
+    }
+}
+
 impl ClusterCoordinator {
     /// Create a coordinator in single-node mode (no Raft, always leader).
     pub fn new(config: ClusterConfig) -> Self {
@@ -367,10 +379,10 @@ impl ClusterCoordinator {
             .as_ref()
             .ok_or_else(|| crate::Error::Raft("raft not started".into()))?;
 
-        let response = raft.client_write(request).await.map_err(|e| {
-            // Check if this is a ForwardToLeader error
-            crate::Error::Raft(format!("client_write failed: {e}"))
-        })?;
+        let response = raft
+            .client_write(request)
+            .await
+            .map_err(client_write_error)?;
 
         Ok(response.data)
     }
@@ -538,6 +550,27 @@ async fn bootstrap_cluster(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The leadership can move between routing a write and proposing it. openraft then answers
+    /// "has to forward request to …"; told as a plain Raft error that was a 500 to the client,
+    /// seen under load on a three-node cluster. It is the retryable "not the leader".
+    #[test]
+    fn a_write_refused_for_a_new_leader_is_not_leader() {
+        use openraft::error::{ClientWriteError, ForwardToLeader, RaftError};
+        let e = RaftError::APIError(ClientWriteError::ForwardToLeader(ForwardToLeader {
+            leader_id: Some(3),
+            leader_node: Some(NodeInfo {
+                addr: "http://node-3:9433".into(),
+            }),
+        }));
+        assert!(matches!(
+            client_write_error(e),
+            crate::Error::NotLeader(Some(3))
+        ));
+
+        let fatal = RaftError::Fatal(openraft::error::Fatal::Stopped);
+        assert!(matches!(client_write_error(fatal), crate::Error::Raft(_)));
+    }
 
     #[test]
     fn single_node_is_leader() {

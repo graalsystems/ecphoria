@@ -3991,3 +3991,117 @@ async fn one_missing_file_inside_a_directory_artifact_still_fails() {
     assert!(err.to_string().contains("backup incomplete"), "{err}");
     assert!(err.to_string().contains("load.sql"), "{err}");
 }
+
+// ── Applying a change-set: batched when it can be ───────────────────────────────────────────
+
+/// A replicated document batch is hundreds of rows per Raft entry. Written one row at a time
+/// (each its own DuckDB transaction) an entry held the Raft apply for seconds: on a three-node
+/// cluster that was 77 sections/s and a leader that missed its heartbeats under load.
+#[tokio::test]
+async fn a_change_set_of_many_rows_is_written_as_one_batch() {
+    let engine = EcphoriaEngine::new(inmem_config()).await.unwrap();
+    let scope = MemoryScope::tenant("acme");
+    let rows: Vec<MemoryRow> = (0..300)
+        .map(|i| MemoryRow {
+            memory: Memory::new(scope.clone(), format!("section {i} about the quorum lease")),
+            embedding: None,
+        })
+        .collect();
+    let first = rows[0].memory.id;
+
+    assert_eq!(engine.memory_apply_rows(rows.clone()).await.unwrap(), 300);
+    assert_eq!(
+        engine.memory_store.single_row_writes(),
+        0,
+        "300 new rows must not be 300 single-row transactions"
+    );
+    assert_eq!(engine.memory_count().await.unwrap(), 300);
+
+    // Replayed (a restart re-applies a committed entry): same rows, still no row-at-a-time write.
+    assert_eq!(engine.memory_apply_rows(rows).await.unwrap(), 300);
+    assert_eq!(engine.memory_store.single_row_writes(), 0);
+    assert_eq!(engine.memory_count().await.unwrap(), 300);
+    assert!(engine.memory_store.get(first).await.unwrap().is_some());
+}
+
+/// The batched write appends new rows without conflict handling, so a change-set that names an
+/// id twice stays on the row-at-a-time path, where the later row wins.
+#[tokio::test]
+async fn a_change_set_naming_an_id_twice_keeps_the_later_row() {
+    let engine = EcphoriaEngine::new(inmem_config()).await.unwrap();
+    let scope = MemoryScope::tenant("acme");
+    let mut v1 = Memory::new(scope.clone(), "the lease lasts ten seconds");
+    v1.subject = Some("lease".into());
+    let mut v2 = v1.clone();
+    v2.content = "the lease lasts thirty seconds".into();
+    let id = v1.id;
+
+    let rows = vec![
+        MemoryRow {
+            memory: v1,
+            embedding: None,
+        },
+        MemoryRow {
+            memory: v2,
+            embedding: None,
+        },
+    ];
+    assert_eq!(engine.memory_apply_rows(rows).await.unwrap(), 2);
+    assert_eq!(engine.memory_store.single_row_writes(), 2);
+    assert_eq!(engine.memory_count().await.unwrap(), 1);
+    let kept = engine.memory_store.get(id).await.unwrap().unwrap();
+    assert_eq!(kept.content, "the lease lasts thirty seconds");
+}
+
+/// The graph a replica derives from a memory's text does not depend on the write path.
+#[tokio::test]
+async fn a_batched_change_set_still_derives_the_graph() {
+    let mut cfg = inmem_config();
+    cfg.memory.cognition.auto_graph = true;
+    let engine = EcphoriaEngine::new(cfg).await.unwrap();
+    let scope = MemoryScope::tenant("acme");
+    let row = |text: &str| MemoryRow {
+        memory: Memory::new(scope.clone(), text),
+        embedding: None,
+    };
+
+    // One row: the row-at-a-time path.
+    let alone = EcphoriaEngine::new({
+        let mut c = inmem_config();
+        c.memory.cognition.auto_graph = true;
+        c
+    })
+    .await
+    .unwrap();
+    let single = row("Alice manages Bob");
+    let triples = crate::memory::cognition::extract_triples(&single.memory.content);
+    assert!(
+        !triples.is_empty(),
+        "the fixture sentence must yield a triple"
+    );
+    alone.memory_apply_rows(vec![single]).await.unwrap();
+    let want = alone
+        .memory_store
+        .list_edges_all("acme", 100)
+        .await
+        .unwrap()
+        .len();
+    assert!(want > 0);
+
+    // The same sentence beside another row: the batched path.
+    engine
+        .memory_apply_rows(vec![
+            row("Alice manages Bob"),
+            row("nothing to extract here"),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(engine.memory_store.single_row_writes(), 0);
+    let got = engine
+        .memory_store
+        .list_edges_all("acme", 100)
+        .await
+        .unwrap()
+        .len();
+    assert_eq!(got, want);
+}
