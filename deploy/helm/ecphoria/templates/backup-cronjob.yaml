@@ -43,9 +43,20 @@ spec:
                 {{- toYaml .Values.securityContext | nindent 16 }}
               resources:
                 {{- toYaml .Values.backup.cronjob.resources | nindent 16 }}
+              {{- if .Values.config.gateway.tls.existingSecret }}
+              volumeMounts:
+                - name: gateway-tls
+                  mountPath: /etc/ecphoria/tls
+                  readOnly: true
+              {{- end }}
               env:
                 - name: ECPHORIA_URL
-                  value: "http://{{ include "ecphoria.fullname" . }}:{{ .Values.service.httpPort }}"
+                  value: "{{ if .Values.config.gateway.tls.existingSecret }}https{{ else }}http{{ end }}://{{ include "ecphoria.fullname" . }}:{{ .Values.service.httpPort }}"
+                {{- if .Values.config.gateway.tls.existingSecret }}
+                # The gateway serves TLS: trust the mounted cert (its SAN must name the Service).
+                - name: CACERT
+                  value: "/etc/ecphoria/tls/{{ .Values.config.gateway.tls.certKey }}"
+                {{- end }}
                 - name: TARGET
                   value: {{ .Values.backup.cronjob.target | quote }}
                 {{- if .Values.backup.cronjob.apiKeySecret }}
@@ -64,6 +75,7 @@ spec:
                   # in-process timer is that a failed backup is a failed *object* someone can alert
                   # on, so nothing here may exit 0 on a bad answer.
                   RESPONSE=$(curl -fsS -X POST \
+                    ${CACERT:+--cacert "${CACERT}"} \
                     ${API_KEY:+-H "Authorization: Bearer ${API_KEY}"} \
                     "${ECPHORIA_URL}/api/v1/admin/backup?target=${TARGET}")
                   echo "${RESPONSE}"
@@ -83,4 +95,10 @@ spec:
                     }
                   fi
                   echo "backup ok"
+          {{- if .Values.config.gateway.tls.existingSecret }}
+          volumes:
+            - name: gateway-tls
+              secret:
+                secretName: {{ .Values.config.gateway.tls.existingSecret | quote }}
+          {{- end }}
 {{- end }}

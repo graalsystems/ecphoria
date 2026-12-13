@@ -35,6 +35,24 @@ db_path = "./data/state.db"
 # contradiction_review = false   # true → contradictions queue for human review instead of auto-superseding
 # decay_interval_secs = 0        # >0 → leader forgets decayed memories on this interval (0 = off)
 
+# Lexical (BM25) arm. "default" = Porter stemming, English-minded (the historical behaviour).
+# "multilingual" = accent-folded tokens, Snowball stemming and stop words per language, prefix
+# expansion of the query. Changing the profile rebuilds the lexical index on the next boot.
+[memory.lexical]
+# profile = "default"            # "default" | "multilingual"   (env ECPHORIA_MEMORY__LEXICAL__PROFILE)
+# languages = ["fr", "en"]       # languages a query is expanded and matched in
+# default_language = ""          # row without a doc_lang facet: "" = best of every language | "fr" | "none"
+
+# The memory layer's vector index is saved to <memories.duckdb>.vectors/ and verified at boot, so a
+# restart does not re-parse every embedding. Derived data: any problem means a logged rebuild.
+[memory.vector]
+# scalar = "f32"                 # "f32" | "f16" | "i8"; smaller = less RAM, lower recall (docs/benchmarks-kb.md). A change rebuilds.
+# persist = true
+# save_interval_secs = 300       # periodic save when something changed (0 = on shutdown only)
+# save_after_writes = 50000
+# replay_margin_secs = 120       # rows this close to the save are re-read at boot
+# exact_scan_below = 5000        # a search that can see at most this many vectors ranks them exactly instead of walking the graph (0 = never)
+
 # Per-tenant rules over what may be written: attribution, and the shape of typed facts.
 # Both are off by default — see docs/facts.md.
 [memory.governance]
@@ -53,6 +71,10 @@ provider = "ollama"            # "ollama" | "openai" | "local" | "none"
 #   multilingual-e5-small (384) | nomic-embed (768), and set `dimension` to match.
 model = "nomic-embed-text"
 dimension = 768
+# Prefixes some models need (e5: "query: " / "passage: "). Unset = derived from the model name (e5,
+# nomic); "" = none even for those models.
+# query_prefix = "query: "
+# document_prefix = "passage: "
 batch_size = 64
 ollama_url = "http://localhost:11434"
 openai_api_key = ""
@@ -95,8 +117,20 @@ auth_enabled = false
 #   publish_enabled = true
 #   publish_tenant = "default"
 
+# TLS on the HTTP port (8432). Both paths or neither; a half-configured pair refuses to start.
+# The files are re-read when they change (checked every 30 s). gRPC (9432) is not covered.
+# [gateway.tls]
+# cert_path = "/etc/ecphoria/tls/tls.crt"
+# key_path = "/etc/ecphoria/tls/tls.key"
+#
+# HTTP deadlines (seconds). A hit is a 504 with {"error":{"code":"REQUEST_TIMEOUT"}}; retrying is safe.
+# Under [gateway]:  request_timeout_secs = 30   documents_timeout_secs = 300
+
 [cluster]
 enabled = false
 node_id = 1
 listen = "0.0.0.0:9433"
 peers = []
+# Follower -> leader forwarding over https:// peer_http URLs trusts this PEM bundle; empty = trust
+# gateway.tls.cert_path itself when gateway TLS is on.
+# peer_http_ca_path = ""

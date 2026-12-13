@@ -2,6 +2,41 @@
 
 All notable changes to Ecphoria will be documented in this file.
 
+## [Unreleased]
+
+### Features
+
+- *(memory)* The memory-layer vector index is saved (`<memories.duckdb>.vectors/`, atomic rename, `header.json` written last) and verified on load: kind, format version, dimension, scalar, metric, connectivity, file sizes, graph metadata, duplicate ids. Any refusal is a logged rebuild, never a crash. At boot the index is reconciled against `memories` by keyset paging (rows added, expired or re-permissioned after the save are fixed; rows within `memory.vector.replay_margin_secs` of the save are re-read). A re-embedding invalidates the saved copy. Periodic and shutdown saves; `[memory.vector]` settings.
+- *(memory)* `memory.vector.scalar` = `f32` | `f16` | `i8` (changing it rebuilds the index). Measured memory and recall in `docs/benchmarks-kb.md`.
+- *(lexical)* The FTS5 index is kept across a clean restart (fingerprint of the active rows) and rebuilt after a crash or a profile change by keyset paging, 5 000 rows per transaction, instead of an OFFSET walk.
+- *(documents)* Batch ingest looks up the existing sections of a whole batch in one query per 1 000 documents instead of two queries per document or section (per-document lookups scaled with the corpus: 7.6 ms each at 80k rows).
+- *(bench)* `examples/kb_scale.rs`: document + ACL scale benchmark (ingest, RSS, restart with and without the saved index, latency percentiles, recall@10 against an exact search, leak check).
+
+- *(gateway)* The gRPC port (9432) serves TLS when `gateway.tls` is set: the same certificate, the same 30 s reload as the HTTP port (`tls::grpc_incoming`: our own accept + rustls handshake, ALPN `h2` only, fed to tonic with `serve_with_incoming_shutdown`). A plaintext gRPC client is refused and an unloadable certificate is a startup error; with no `gateway.tls` behaviour is unchanged (plaintext). **Upgrade note:** gRPC clients of a TLS-enabled gateway must now use a TLS channel.
+- *(bench)* `examples/kb_scale.rs --threads N` (concurrent latency phase, QPS per reader class) and `--save-during-ingest-every <docs>` (pause caused by a vector-index save during ingestion); `ops/bench/http_ingest.py` (throughput of `POST /documents/batch` over HTTP, several nodes round-robin); `examples/kb_eval.rs` runs on another corpus (`KB_GOLD`, `KB_INCLUDE`, `KB_EXCLUDE`), with the multilingual lexical profile (`KB_LEXICAL_PROFILE`, `KB_LANGUAGES`) and a real embedding server (`ECPHORIA_EMBEDDING__*`), and reports lexical / vector / hybrid per category.
+
+### Fixes
+
+- *(documents)* The legacy `POST /api/v1/documents` is replicated and role-checked like the batch route. It used to apply the write on the node that received it, with no role check, so in cluster mode followers never got the rows and any authenticated key that reached the route could write. It is now a one-item batch (`document_plan_batch` then the same Raft write); `writer` or `admin` only (a `reader`, `service` or `agent` key gets 403). `project` stays optional and the response keeps its flat shape. The route cannot state an audience, so it is a content-only update: re-ingesting an existing document through it keeps the document's current ACL and facets (it no longer makes a restricted document unrestricted nor resets its source/container/title), and a new document is created unrestricted with no facets (`document_current_audience`).
+- *(documents)* `GET /documents/stats` no longer counts what the caller may not see: a `reader` key now gets the counts of unrestricted documents only (`restricted` is 0, a source or container that holds only restricted documents is absent). `writer`, `service` and `admin` keep the whole counts. The response shape is unchanged.
+- *(engine)* The episodic, state and run stores now stop the start too when they cannot be opened (they used to fall back, the state store without even a log line, to an empty store in memory). The two rebuildable indexes (the event vector index reload and the lexical index) still fall back, but log at `error` level with the path and increment `ecphoria_index_open_failures_total{index}`.
+- *(engine)* A cognition store that cannot be opened (the file is locked by another process, unreadable, or a migration failed) now **stops the start**. It used to fall back, with a warning, to an empty store in memory: the server answered as if the knowledge base were empty, lost every write at the next restart, and reconciled the on-disk lexical and vector indexes against a table with no rows, emptying them.
+- *(docker)* The image owns `/data`. The directory did not exist in the image, so the volume Docker creates for it (`docker run` without `-v`, or a named volume on first use) belonged to root and the server's user could not write there: every store failed to open and the server ran **in memory, without saying so**. Now that a store that cannot be opened stops the start, such a container would not start at all; `/data` is created for the server's user, so it starts and persists. A bind mount or a Kubernetes volume keeps its own owner.
+- *(storage)* The state store, the run store and the lexical index wait for a concurrent opener of the same new file (busy timeout set first, the switch to WAL retried for up to five seconds). SQLite answers `database is locked` at once in that race, without calling the busy handler; it used to end in a silent in-memory store, and would now have stopped the start.
+- *(engine)* A first start (nothing saved yet) is not reported as an unreadable event vector index: only a saved index that cannot be read is logged as an error and counted in `ecphoria_index_open_failures_total`.
+- *(config)* `CoreConfig::in_memory()`: the defaults with the four stores in memory, for an embedded throw-away engine and for tests (the defaults point at `./data/…`, which every engine started from the same directory shares).
+- *(memory)* A restore from backup invalidates the saved vector index, so a crash before the next save rebuilds it instead of reconciling it against the restored rows.
+
+### Performance
+
+- *(search)* A filtered vector search whose caller can see only a few vectors of a partition (at most `memory.vector.exact_scan_below`, default 5 000; `0` disables it) now ranks those vectors exactly instead of running the filtered graph walk, which was the slowest case. Each partition keeps its keys by ACL set and by container to bound the visible set cheaply; the candidate re-read and ACL re-check are unchanged. `ecphoria_vector_filtered_searches_total{path}` counts the two paths, and `examples/kb_scale.rs` reports `exact_scans=<n>` per reader.
+- *(search)* The candidate re-read (`get_active_by_ids`) no longer carries the caller's ACL in its SQL and passes the wanted ids as one joined parameter. With `acl_set IN (<the caller's sets>)` in the statement DuckDB stopped using the key and evaluated the list on every row: re-reading six candidates took 300 ms for a caller holding a thousand sets, 2 ms without. The permission check is unchanged: every row read is checked against the ACL it carries. Hybrid search p50 on the synthetic corpus, for the reader who sees half of it: 440 ms to 125 ms at 200k sections, 1 809 ms to 309 ms at 1M (`docs/benchmarks-kb.md`).
+- *(memory)* Index entries no longer carry a copy of the content or metadata (it is read from DuckDB on a hit); `memory_index_search` reads its candidates with one query instead of one per hit.
+
+### Documentation
+
+- Per-document permissions (`docs/security.md`, `docs/threat-model.md`), the Documents API request and response schemas and the re-embed route in `docs/openapi.yaml`, the error envelope and timeouts in `docs/api-reference.md`, vector index persistence and sizing in `docs/deployment.md`, the service role over MCP in `docs/connect-claude.md`, the external-index contract in `docs/integrations/tranibor.md`.
+
 ## [0.2.10] - 2026-12-09
 
 ### Security

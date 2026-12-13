@@ -42,14 +42,25 @@ impl ClusterState {
         coordinator: Arc<RwLock<ClusterCoordinator>>,
         peer_http: HashMap<u64, String>,
     ) -> Self {
+        // A write that has to cross one hop should still fail fast rather than hang a client.
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap_or_default();
+        Self::with_client(coordinator, peer_http, client)
+    }
+
+    /// With a client that trusts what the deployment's `https://` peers present (see
+    /// `server::forwarding_client`).
+    pub fn with_client(
+        coordinator: Arc<RwLock<ClusterCoordinator>>,
+        peer_http: HashMap<u64, String>,
+        client: reqwest::Client,
+    ) -> Self {
         Self {
             coordinator,
             peer_http: Arc::new(peer_http),
-            // A write that has to cross one hop should still fail fast rather than hang a client.
-            client: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(30))
-                .build()
-                .unwrap_or_default(),
+            client,
         }
     }
 }
@@ -143,13 +154,15 @@ pub async fn require_leader_for_writes(
 /// fleet rather than piling them on the leader — a difference in where telemetry lands, not in
 /// replicated state.
 fn is_read_only_post(req: &Request) -> bool {
-    const READ_ONLY: [&str; 6] = [
+    const READ_ONLY: [&str; 8] = [
         "/query",  // SELECT-only, enforced by the SQL guard
         "/search", // semantic vector search
         "/embed-and-search",
         "/memories/search",
         "/context-pack",
         "/attachments/search-image",
+        "/documents/search", // hybrid retrieval over documents
+        "/documents/read",   // one document as Markdown
     ];
     if req.method() != axum::http::Method::POST {
         return false;
@@ -210,6 +223,8 @@ mod tests {
             "/memories/search",
             "/context-pack",
             "/attachments/search-image",
+            "/documents/search",
+            "/documents/read",
         ] {
             assert!(is_read_only_post(&post(path)), "{path} should be a read");
         }
@@ -228,6 +243,10 @@ mod tests {
             "/memories/link",
             "/documents",
             "/documents/prune",
+            "/documents/batch",
+            "/documents/acl",
+            "/documents/expire",
+            "/documents/search/extra",
             "/ingest",
             "/runs",
             "/agents/run",

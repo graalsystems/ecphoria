@@ -119,7 +119,7 @@ impl RaftNetworkFactory<TypeConfig> for Factory {
 }
 
 async fn inmem_engine() -> Arc<EcphoriaEngine> {
-    let mut c = ecphoria_core::CoreConfig::default();
+    let mut c = ecphoria_core::CoreConfig::in_memory();
     c.memory.episodic.db_path = ":memory:".into();
     c.memory.state.db_path = ":memory:".into();
     c.memory.cognition.db_path = ":memory:".into();
@@ -267,6 +267,7 @@ async fn cluster_forms_from_config_via_coordinator() {
             shard_index: 0,
             shard_base_urls: String::new(),
             peer_http: String::new(),
+            peer_http_ca_path: String::new(),
         };
         let mut coord = ClusterCoordinator::new(config);
         coord
@@ -542,6 +543,310 @@ async fn three_node_cluster_replicates_runs() {
         }
         assert!(converged, "node {id} did not converge to the succeeded run");
     }
+
+    for raft in rafts.into_values() {
+        let _ = raft.shutdown().await;
+    }
+}
+
+/// Documents over Raft: the leader plans, the rows travel as `MemoryUpsert`, and every node
+/// applies them. An in-place permission change, a content-free ACL update and an expiry must
+/// leave every follower serving exactly what the leader serves.
+#[tokio::test]
+async fn three_node_cluster_replicates_documents() {
+    use ecphoria_core::engine::{DocumentBatchItem, DocumentFacetsIn, DocumentFilters};
+    use ecphoria_core::memory::cognition::MemoryScope;
+
+    const MD: &str =
+        "# Runbook\n\nIntro about the quorum lease.\n\n## Failover\n\nPromote the standby.\n";
+    let scope = MemoryScope::tenant("acme");
+    let item = |acl: Option<Vec<String>>, container: &str| DocumentBatchItem {
+        path: "c/1".into(),
+        content: MD.into(),
+        valid_from: None,
+        acl,
+        facets: DocumentFacetsIn {
+            source: Some("confluence".into()),
+            container: Some(container.into()),
+            ..Default::default()
+        },
+        metadata: serde_json::json!({}),
+    };
+    let who = |s: &str| vec![s.to_string()];
+
+    let router = Router::default();
+    let mut engines: BTreeMap<NodeId, Arc<EcphoriaEngine>> = BTreeMap::new();
+    let mut rafts: BTreeMap<NodeId, RaftHandle> = BTreeMap::new();
+    for id in 1..=3u64 {
+        let engine = inmem_engine().await;
+        let (log, sm) = Adaptor::new(MemStore::new(Some(engine.clone())));
+        let raft = Raft::new(
+            id,
+            raft_config(),
+            Factory {
+                router: router.clone(),
+            },
+            log,
+            sm,
+        )
+        .await
+        .unwrap();
+        router.register(id, raft.clone());
+        engines.insert(id, engine);
+        rafts.insert(id, raft);
+    }
+    let members: BTreeMap<NodeId, NodeInfo> = (1..=3u64)
+        .map(|id| {
+            (
+                id,
+                NodeInfo {
+                    addr: format!("mem://{id}"),
+                },
+            )
+        })
+        .collect();
+    rafts[&1].initialize(members).await.unwrap();
+    let mut leader = None;
+    for _ in 0..100 {
+        if let Some(l) = rafts[&1].metrics().borrow().current_leader {
+            leader = Some(l);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let leader = leader.expect("a leader should be elected");
+    let le = &engines[&leader];
+
+    let ship = |rows: Vec<_>| {
+        let raft = rafts[&leader].clone();
+        async move {
+            raft.client_write(AppRequest::MemoryUpsert { rows })
+                .await
+                .unwrap();
+        }
+    };
+    // What each node answers for a principal: (hits, container of the first hit).
+    let answer = |e: Arc<EcphoriaEngine>, p: &'static str| {
+        let scope = scope.clone();
+        async move {
+            let v = e.acl_view("acme", &[p.to_string()]);
+            let r = e
+                .document_search(&scope, "kb", "quorum", 10, &v, &DocumentFilters::default())
+                .await
+                .unwrap();
+            r.hits.len()
+        }
+    };
+    let converge = |want: Vec<(&'static str, usize)>| {
+        let engines = engines.clone();
+        async move {
+            for (id, e) in &engines {
+                let mut ok = false;
+                for _ in 0..100 {
+                    let mut all = true;
+                    for (p, n) in &want {
+                        if answer(e.clone(), p).await != *n {
+                            all = false;
+                        }
+                    }
+                    if all {
+                        ok = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                assert!(ok, "node {id} did not converge on {want:?}");
+            }
+        }
+    };
+
+    // 1. A new restricted document.
+    let plan = le
+        .document_plan_batch(&scope, "kb", None, vec![item(Some(who("user:a")), "ENG")])
+        .await
+        .unwrap();
+    assert!(plan.errors.is_empty());
+    ship(plan.groups.into_iter().flatten().collect()).await;
+    converge(vec![("user:a", 1), ("user:b", 0)]).await;
+
+    // 2. Same text, another audience and container: an in-place update, no vectors shipped.
+    let plan = le
+        .document_plan_batch(&scope, "kb", None, vec![item(Some(who("user:b")), "OPS")])
+        .await
+        .unwrap();
+    assert_eq!(plan.results[0].updated, 2);
+    ship(plan.groups.into_iter().flatten().collect()).await;
+    converge(vec![("user:a", 0), ("user:b", 1)]).await;
+
+    // 3. A permissions-only update.
+    let (rows, _) = le
+        .document_set_acl_plan(&scope, "kb", &[("c/1".into(), Some(who("user:c")))])
+        .await
+        .unwrap();
+    ship(rows).await;
+    converge(vec![("user:a", 0), ("user:b", 0), ("user:c", 1)]).await;
+
+    // 4. Expiry.
+    let (rows, n) = le
+        .document_expire_plan(&scope, "kb", &["c/1".into()])
+        .await
+        .unwrap();
+    assert_eq!(n, 2);
+    ship(rows).await;
+    converge(vec![("user:c", 0)]).await;
+
+    for raft in rafts.into_values() {
+        let _ = raft.shutdown().await;
+    }
+}
+
+/// The write path of the legacy `POST /api/v1/documents` (a one-item batch with no project, planned
+/// by the leader and shipped as `MemoryUpsert`, exactly what the gateway handler does): every node
+/// ends with the sections, a re-ingest confirms without a new row, a changed section supersedes on
+/// all of them. The harness drives engines and Raft, not the HTTP handler, so this is the level at
+/// which the existing batch test works too; the handler itself is covered in the gateway tests.
+#[tokio::test]
+async fn three_node_cluster_replicates_the_legacy_single_document_write() {
+    use ecphoria_core::engine::{DocumentBatchItem, DocumentFacetsIn};
+    use ecphoria_core::memory::cognition::MemoryScope;
+
+    const MD: &str =
+        "# Runbook\n\nIntro about the quorum lease.\n\n## Failover\n\nPromote the standby.\n";
+    let scope = MemoryScope::tenant("acme");
+    let item = |content: &str| DocumentBatchItem {
+        path: "docs/legacy.md".into(),
+        content: content.into(),
+        valid_from: None,
+        acl: None,
+        facets: DocumentFacetsIn::default(),
+        metadata: serde_json::json!({}),
+    };
+
+    let router = Router::default();
+    let mut engines: BTreeMap<NodeId, Arc<EcphoriaEngine>> = BTreeMap::new();
+    let mut rafts: BTreeMap<NodeId, RaftHandle> = BTreeMap::new();
+    for id in 1..=3u64 {
+        let engine = inmem_engine().await;
+        let (log, sm) = Adaptor::new(MemStore::new(Some(engine.clone())));
+        let raft = Raft::new(
+            id,
+            raft_config(),
+            Factory {
+                router: router.clone(),
+            },
+            log,
+            sm,
+        )
+        .await
+        .unwrap();
+        router.register(id, raft.clone());
+        engines.insert(id, engine);
+        rafts.insert(id, raft);
+    }
+    let members: BTreeMap<NodeId, NodeInfo> = (1..=3u64)
+        .map(|id| {
+            (
+                id,
+                NodeInfo {
+                    addr: format!("mem://{id}"),
+                },
+            )
+        })
+        .collect();
+    rafts[&1].initialize(members).await.unwrap();
+    let mut leader = None;
+    for _ in 0..100 {
+        if let Some(l) = rafts[&1].metrics().borrow().current_leader {
+            leader = Some(l);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let leader = leader.expect("a leader should be elected");
+    let le = &engines[&leader];
+
+    // Active sections of the document on every node, by content.
+    let converge = |want: Vec<&'static str>| {
+        let engines = engines.clone();
+        let scope = scope.clone();
+        async move {
+            for (id, e) in &engines {
+                let mut ok = false;
+                for _ in 0..100 {
+                    // A section's content carries its heading trail, so match on containment.
+                    let got: Vec<String> = e
+                        .memory_all(&scope, 100)
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .filter(|m| m.mem_type == "chunk" && m.project.is_none())
+                        .map(|m| m.content)
+                        .collect();
+                    if got.len() == want.len()
+                        && want.iter().all(|w| got.iter().any(|g| g.contains(w)))
+                    {
+                        ok = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                assert!(ok, "node {id} did not converge on {want:?}");
+            }
+        }
+    };
+    let ship = |rows: Vec<_>| {
+        let raft = rafts[&leader].clone();
+        async move {
+            raft.client_write(AppRequest::MemoryUpsert { rows })
+                .await
+                .unwrap();
+        }
+    };
+
+    // 1. First ingest: two sections inserted, present on all three nodes.
+    let plan = le
+        .document_plan_batch(&scope, "", None, vec![item(MD)])
+        .await
+        .unwrap();
+    assert!(plan.errors.is_empty());
+    assert_eq!(plan.results[0].inserted, 2);
+    ship(plan.groups.into_iter().flatten().collect()).await;
+    converge(vec![
+        "Intro about the quorum lease.",
+        "Promote the standby.",
+    ])
+    .await;
+
+    // 2. The same content again: confirmed, no row to ship.
+    let plan = le
+        .document_plan_batch(&scope, "", None, vec![item(MD)])
+        .await
+        .unwrap();
+    assert_eq!(
+        (plan.results[0].confirmed, plan.results[0].inserted),
+        (2, 0)
+    );
+    assert_eq!(plan.rows().count(), 0);
+
+    // 3. One section changes: it supersedes on every node.
+    let changed = MD.replace(
+        "Promote the standby.",
+        "Promote the standby and fence the leader.",
+    );
+    let plan = le
+        .document_plan_batch(&scope, "", None, vec![item(&changed)])
+        .await
+        .unwrap();
+    assert_eq!(
+        (plan.results[0].superseded, plan.results[0].confirmed),
+        (1, 1)
+    );
+    ship(plan.groups.into_iter().flatten().collect()).await;
+    converge(vec![
+        "Intro about the quorum lease.",
+        "Promote the standby and fence the leader.",
+    ])
+    .await;
 
     for raft in rafts.into_values() {
         let _ = raft.shutdown().await;

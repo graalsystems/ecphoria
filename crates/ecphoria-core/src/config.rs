@@ -39,6 +39,21 @@ pub struct CoreConfig {
     pub backup: BackupConfig,
 }
 
+impl CoreConfig {
+    /// The defaults with the four stores in memory (episodic, state, cognition, run ledger):
+    /// nothing is opened on disk and nothing survives the process. What an embedded, throw-away
+    /// engine wants, and what a test wants: the defaults point at `./data/…`, a place every engine
+    /// started from the same directory shares, and a store that cannot be opened stops the start.
+    pub fn in_memory() -> Self {
+        let mut config = Self::default();
+        config.memory.episodic.db_path = ":memory:".into();
+        config.memory.state.db_path = ":memory:".into();
+        config.memory.cognition.db_path = ":memory:".into();
+        config.runtime.db_path = ":memory:".into();
+        config
+    }
+}
+
 impl std::fmt::Debug for CoreConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CoreConfig")
@@ -103,6 +118,135 @@ pub struct MemoryConfig {
     pub promotion: PromotionConfig,
     pub query_log: QueryLogConfig,
     pub governance: GovernanceConfig,
+    pub lexical: LexicalConfig,
+    pub vector: VectorConfig,
+}
+
+/// Scalar kind a vector is stored as in the memory layer's HNSW index.
+///
+/// `f32` is exact; `f16` halves the vector memory for a recall loss that is usually within
+/// noise; `i8` quarters it, with a measurable recall cost (see `docs/benchmarks-kb.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VectorScalar {
+    #[default]
+    F32,
+    F16,
+    I8,
+}
+
+impl VectorScalar {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VectorScalar::F32 => "f32",
+            VectorScalar::F16 => "f16",
+            VectorScalar::I8 => "i8",
+        }
+    }
+}
+
+/// The memory layer's vector index: precision and persistence.
+///
+/// ```toml
+/// [memory.vector]
+/// scalar = "f32"            # "f32" | "f16" | "i8"; a change rebuilds the index at the next start
+/// persist = true            # save the index and load it at boot instead of rebuilding it
+/// dir = ""                  # "" = <cognition db path>.vectors, next to the DuckDB file
+/// save_interval_secs = 300  # periodic save when anything changed (0 = only on shutdown)
+/// save_after_writes = 50000 # ... or as soon as this many writes accumulated (0 = never by count)
+/// replay_margin_secs = 120  # rows written this close before a save are re-read at boot
+/// exact_scan_below = 5000   # a filtered search that can see at most this many vectors ranks them
+///                           # exactly instead of walking the graph (0 = never)
+/// ```
+///
+/// A saved index is **advisory**: DuckDB stays the source of truth, and boot reconciles the
+/// loaded index against it. A missing, truncated or mismatching file means a rebuild.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct VectorConfig {
+    pub scalar: VectorScalar,
+    pub persist: bool,
+    pub dir: String,
+    pub save_interval_secs: u64,
+    pub save_after_writes: u64,
+    /// A row stamped less than this many seconds before the saved watermark is re-read at boot:
+    /// a write is stamped when it is planned and committed a moment later, so a row can be older
+    /// than the watermark and still missing from (or stale in) the saved graph. Must exceed the
+    /// longest plan-to-commit delay (an embedding call is the slow part).
+    pub replay_margin_secs: u64,
+    /// A filtered vector search whose visible set is bounded by at most this many entries (the ACL
+    /// sets the caller holds, or the containers it names) reads those vectors back and ranks them
+    /// exactly. The filtered graph walk is slowest when the caller sees a tiny share of a
+    /// partition, and an exact scan of a few thousand vectors is cheaper there. 0 disables it.
+    pub exact_scan_below: usize,
+}
+
+impl Default for VectorConfig {
+    fn default() -> Self {
+        Self {
+            scalar: VectorScalar::F32,
+            persist: true,
+            dir: String::new(),
+            save_interval_secs: 300,
+            save_after_writes: 50_000,
+            replay_margin_secs: 120,
+            exact_scan_below: crate::memory::semantic::DEFAULT_EXACT_SCAN_BELOW,
+        }
+    }
+}
+
+/// Which lexical profile the keyword arm runs under.
+///
+/// ```toml
+/// [memory.lexical]
+/// profile = "multilingual"      # "default" (English, Porter) | "multilingual"
+/// languages = ["fr", "en"]      # languages a query is tried in (multilingual only)
+/// default_language = ""         # language of a row with no `doc_lang`; "" = try every language
+/// ```
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct LexicalConfig {
+    /// `default` keeps the English-only FTS5 `porter` index; `multilingual` indexes unstemmed,
+    /// accent-folded tokens and stems at query time and in the second stage (Snowball).
+    pub profile: crate::memory::lexical_ml::LexicalProfile,
+    /// Languages (ISO 639-1) a query is expanded and matched in. Default `["fr", "en"]`.
+    #[serde(deserialize_with = "de_string_or_seq")]
+    pub languages: Vec<String>,
+    /// Language of a row without a `doc_lang` facet. Empty (default): the row is scored under each
+    /// configured language and keeps its best score. A code: that language. `none`: exact terms
+    /// only (no stemming).
+    pub default_language: String,
+}
+
+/// Accepts a TOML array or a comma-separated string (what an environment variable carries).
+fn de_string_or_seq<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Either {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match Either::deserialize(deserializer)? {
+        Either::One(s) => s
+            .split(',')
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty())
+            .collect(),
+        Either::Many(v) => v,
+    })
+}
+
+impl Default for LexicalConfig {
+    fn default() -> Self {
+        Self {
+            profile: Default::default(),
+            languages: vec!["fr".into(), "en".into()],
+            default_language: String::new(),
+        }
+    }
 }
 
 /// What a tenant is allowed to write — attribution and fact shape.
@@ -271,6 +415,13 @@ pub struct CognitionConfig {
     /// Fused candidate pool kept after RRF (read-path) for the importance blend + rerank + top-k.
     #[serde(default = "default_retrieval_pool")]
     pub retrieval_pool: usize,
+    /// Ceiling on ranked lexical matches **read** (permitted or not) while looking for
+    /// `retrieval_scan_cap` candidates a caller's ACL allows. The enumeration stops early once it
+    /// has enough permitted rows; this only bounds the worst case — a caller who may see almost
+    /// nothing in a huge match set. Reaching it is logged and counted
+    /// (`ecphoria_lexical_acl_ceiling_total`): that caller's keyword recall may be incomplete.
+    #[serde(default = "default_retrieval_lexical_max_examined")]
+    pub retrieval_lexical_max_examined: usize,
     #[serde(default)]
     pub graph_expansion: bool,
     /// Auto-populate knowledge-graph edges from each added memory via deterministic triple
@@ -323,6 +474,7 @@ impl Default for CognitionConfig {
             max_memories_per_scope: 0,
             retrieval_scan_cap: default_retrieval_scan_cap(),
             retrieval_pool: default_retrieval_pool(),
+            retrieval_lexical_max_examined: default_retrieval_lexical_max_examined(),
             graph_expansion: false,
             auto_graph: false,
             retrieval_importance_weight: default_importance_weight(),
@@ -369,6 +521,12 @@ fn default_read_pool_size() -> usize {
 /// fetched (kept symmetric so hybrid fusion isn't dominated by one arm). Also the graph-edge cap.
 fn default_retrieval_scan_cap() -> usize {
     2048
+}
+
+/// Ranked lexical matches read at most while collecting permitted candidates (10x the scan cap
+/// default: a caller allowed ~10 % of the matches still fills the window).
+fn default_retrieval_lexical_max_examined() -> usize {
+    20_000
 }
 
 /// Fused candidates kept after RRF for the importance blend + rerank + top-k.
@@ -608,7 +766,28 @@ impl TenantContext {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lexical_languages_accept_array_or_comma_string() {
+        let a: LexicalConfig = serde_json::from_str(r#"{"languages":["fr","de"]}"#).unwrap();
+        assert_eq!(a.languages, vec!["fr", "de"]);
+        let b: LexicalConfig = serde_json::from_str(r#"{"languages":"fr, en,"}"#).unwrap();
+        assert_eq!(b.languages, vec!["fr", "en"]);
+    }
+
     use super::*;
+
+    #[test]
+    fn in_memory_leaves_no_store_on_disk() {
+        let c = CoreConfig::in_memory();
+        for path in [
+            &c.memory.episodic.db_path,
+            &c.memory.state.db_path,
+            &c.memory.cognition.db_path,
+            &c.runtime.db_path,
+        ] {
+            assert_eq!(path, ":memory:");
+        }
+    }
 
     #[test]
     fn default_config() {

@@ -109,6 +109,17 @@ Ecphoria now serves, so point it at the URL directly. (If your client only suppo
 > `resources/read` and `prompts/get` are **not** implemented: resources and prompts are enumerable
 > but not fetchable, so a client that depends on reading them will not work.
 
+**Documents with permissions over MCP.** `search_documents`, `read_document` and `context_pack` are
+read-only tools that return source `url`s to cite. They honour the same per-document permissions as
+the REST routes: a caller sees only unrestricted documents unless the *calling key* is a `service`
+(or admin) key **and** the request carries the end user's principals in the
+`X-Ecphoria-Principals` header (comma-separated, opaque strings). Any other key that sends the
+header is refused (`PRINCIPALS_NOT_ALLOWED`); a document the caller may not see is reported exactly
+like one that does not exist. So an MCP client that must answer *as a user* is configured with
+the `service` key and a per-request header, and never with an admin key (an admin that asserts no
+principals bypasses the filter). The SQL tool (`query`) cannot assert principals. Details:
+[security.md](./security.md#per-document-permissions).
+
 For the one-command setup (MCP registration plus optional session capture), see
 [`ops/daily/`](../ops/daily/).
 

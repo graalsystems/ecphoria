@@ -196,6 +196,30 @@ pub fn router_with_engine_and_auth(
             "/documents/prune",
             axum::routing::post(handlers::document_prune),
         )
+        .route(
+            "/documents/batch",
+            axum::routing::post(handlers::documents_batch),
+        )
+        .route(
+            "/documents/acl",
+            axum::routing::post(handlers::documents_acl),
+        )
+        .route(
+            "/documents/expire",
+            axum::routing::post(handlers::documents_expire),
+        )
+        .route(
+            "/documents/search",
+            axum::routing::post(handlers::documents_search),
+        )
+        .route(
+            "/documents/read",
+            axum::routing::post(handlers::documents_read),
+        )
+        .route(
+            "/documents/stats",
+            axum::routing::get(handlers::documents_stats),
+        )
         // Static segment must be registered alongside `/memories/{id}` — axum prefers the literal.
         .route(
             "/memories/history",
@@ -537,14 +561,106 @@ pub fn router_with_engine_and_auth(
     };
 
     // Global middleware stack (applied bottom-up)
-    app.layer(axum::middleware::from_fn(request_id_middleware))
-        .layer(DefaultBodyLimit::max(MAX_BODY_SIZE))
-        .layer(tower_http::timeout::TimeoutLayer::with_status_code(
-            axum::http::StatusCode::GATEWAY_TIMEOUT,
-            Duration::from_secs(30),
-        ))
-        .layer(TraceLayer::new_for_http())
-        .layer(cors)
+    with_request_timeouts(
+        app.layer(axum::middleware::from_fn(request_id_middleware))
+            .layer(DefaultBodyLimit::max(MAX_BODY_SIZE)),
+        RequestTimeouts::from_config(config),
+    )
+    .layer(TraceLayer::new_for_http())
+    .layer(cors)
+}
+
+/// The two request deadlines (`gateway.request_timeout_secs`, `gateway.documents_timeout_secs`).
+#[derive(Clone, Copy, Debug)]
+pub struct RequestTimeouts {
+    /// Every route except the document writes.
+    pub default: Duration,
+    /// `POST /documents`, `/documents/batch`, `/documents/acl`, `/documents/expire`,
+    /// `/documents/prune`: a loader sends hundreds of documents at a time and the embedding
+    /// provider may be remote.
+    pub documents: Duration,
+}
+
+impl RequestTimeouts {
+    pub fn from_config(config: &crate::server::GatewayConfig) -> Self {
+        // 0 would answer 504 to everything; treat it as "use the default".
+        let secs = |v: u64, d: u64| Duration::from_secs(if v == 0 { d } else { v });
+        Self {
+            default: secs(config.request_timeout_secs, 30),
+            documents: secs(config.documents_timeout_secs, 300),
+        }
+    }
+
+    /// The longest deadline any route has: what a hop to another node (leader forwarding, shard
+    /// routing) must be allowed to wait, or a forwarded document batch would be cut at the short
+    /// deadline while the leader is still working on it.
+    pub fn longest(&self) -> Duration {
+        self.default.max(self.documents)
+    }
+
+    fn for_path(&self, method: &axum::http::Method, path: &str) -> Duration {
+        let is_document_write = method == axum::http::Method::POST
+            && matches!(
+                path.trim_end_matches('/'),
+                "/api/v1/documents"
+                    | "/api/v1/documents/batch"
+                    | "/api/v1/documents/acl"
+                    | "/api/v1/documents/expire"
+                    | "/api/v1/documents/prune"
+            );
+        if is_document_write {
+            self.documents
+        } else {
+            self.default
+        }
+    }
+}
+
+/// Apply the two request deadlines to `app`.
+pub fn with_request_timeouts(app: Router, timeouts: RequestTimeouts) -> Router {
+    app.layer(axum::middleware::from_fn_with_state(
+        timeouts,
+        request_timeout_middleware,
+    ))
+}
+
+/// Answer **504** with a JSON error (`REQUEST_TIMEOUT`) when a request outlives its deadline.
+///
+/// Replaces a bare `TimeoutLayer`, which answered 504 with an empty body and one deadline for
+/// everything. The body says what a loader needs to know: the request may have been partly
+/// applied, and sending it again is safe (an unchanged section writes nothing).
+async fn request_timeout_middleware(
+    axum::extract::State(timeouts): axum::extract::State<RequestTimeouts>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let limit = timeouts.for_path(req.method(), req.uri().path());
+    let request_id = req
+        .headers()
+        .get(&X_REQUEST_ID)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    match tokio::time::timeout(limit, next.run(req)).await {
+        Ok(resp) => resp,
+        Err(_) => {
+            metrics::counter!("ecphoria_http_request_timeouts_total").increment(1);
+            let mut resp = handlers::api_error(
+                axum::http::StatusCode::GATEWAY_TIMEOUT,
+                "REQUEST_TIMEOUT",
+                format!(
+                    "the request did not finish within {} s and was abandoned; it may have been \
+                     partly applied. Retrying is safe: writes are idempotent (an unchanged \
+                     document section writes nothing). Send fewer documents per call, or raise \
+                     gateway.request_timeout_secs / gateway.documents_timeout_secs",
+                    limit.as_secs()
+                ),
+            );
+            if let Some(id) = request_id.and_then(|v| v.parse().ok()) {
+                resp.headers_mut().insert(X_REQUEST_ID.clone(), id);
+            }
+            resp
+        }
+    }
 }
 
 /// Middleware that reads or generates an `X-Request-Id` header and includes it in the response.
@@ -634,7 +750,7 @@ mod publish_tests {
     use tower::ServiceExt;
 
     async fn seed_engine() -> Arc<EcphoriaEngine> {
-        let mut c = ecphoria_core::CoreConfig::default();
+        let mut c = ecphoria_core::CoreConfig::in_memory();
         c.memory.episodic.db_path = ":memory:".into();
         c.memory.state.db_path = ":memory:".into();
         c.memory.cognition.db_path = ":memory:".into();
@@ -723,7 +839,7 @@ mod reindex_tests {
     use tower::ServiceExt;
 
     async fn engine_with_events(n: usize) -> Arc<EcphoriaEngine> {
-        let mut c = ecphoria_core::CoreConfig::default();
+        let mut c = ecphoria_core::CoreConfig::in_memory();
         c.memory.episodic.db_path = ":memory:".into();
         c.memory.state.db_path = ":memory:".into();
         c.memory.cognition.db_path = ":memory:".into();

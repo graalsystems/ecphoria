@@ -41,7 +41,21 @@ pub(crate) fn referenced_tables(sql: &str) -> crate::Result<Vec<String>> {
 /// its own rows (the same AST-rewrite technique `EpisodicStore` uses for `episodic`/`sessions`).
 /// Rejects any direct reference to an internal `<table>__t_*` view. Fails **closed**: unparseable
 /// SQL is rejected, never run unscoped.
+#[cfg(test)]
 pub(crate) fn scope_tables(sql: &str, tenant: &str, base_tables: &[&str]) -> crate::Result<String> {
+    scope_tables_with(sql, base_tables, &|table| {
+        EpisodicStore::tenant_scoped_view_name(table, tenant)
+    })
+}
+
+/// [`scope_tables`] with the target view name chosen by the caller (`view_for(table)`), so one
+/// rewrite serves the whole-tenant views and the ACL-restricted ones. Direct references to any
+/// internal `<table>__t_*` view stay forbidden whichever naming is used.
+pub(crate) fn scope_tables_with(
+    sql: &str,
+    base_tables: &[&str],
+    view_for: &dyn Fn(&str) -> String,
+) -> crate::Result<String> {
     let mut statements = Parser::parse_sql(&DuckDbDialect {}, sql)
         .map_err(|e| crate::Error::Query(format!("SQL parse error (tenant scope): {e}")))?;
     if statements.is_empty() {
@@ -56,7 +70,7 @@ pub(crate) fn scope_tables(sql: &str, tenant: &str, base_tables: &[&str]) -> cra
                 .map(|i| i.value.to_ascii_lowercase())
                 .unwrap_or_default();
             if base_tables.contains(&last.as_str()) {
-                let view = EpisodicStore::tenant_scoped_view_name(&last, tenant);
+                let view = view_for(&last);
                 *name = ObjectName(vec![Ident::new(view)]);
             } else if base_tables
                 .iter()
@@ -82,6 +96,33 @@ pub(crate) fn scope_tables(sql: &str, tenant: &str, base_tables: &[&str]) -> cra
         .map(|s| s.to_string())
         .collect::<Vec<_>>()
         .join("; "))
+}
+
+/// Refuse a query that names any of `forbidden` (lower-cased last identifier of a relation, so
+/// `main.memory_acl_sets` and `"Memory_ACL_Sets"` are caught too). SQL the parser cannot read
+/// (DuckDB-only syntax) is refused when it so much as mentions a forbidden name, and left to the
+/// engine otherwise, exactly as table routing treats it.
+pub(crate) fn reject_tables(sql: &str, forbidden: &[&str]) -> crate::Result<()> {
+    let tables = match referenced_tables(sql) {
+        Ok(t) => t,
+        Err(_) => {
+            let lower = sql.to_ascii_lowercase();
+            return match forbidden.iter().find(|f| lower.contains(*f)) {
+                Some(t) => Err(crate::Error::Query(format!(
+                    "table `{t}` is internal and cannot be queried"
+                ))),
+                None => Ok(()),
+            };
+        }
+    };
+    for t in tables {
+        if forbidden.contains(&t.as_str()) {
+            return Err(crate::Error::Query(format!(
+                "table `{t}` is internal and cannot be queried"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -114,6 +155,27 @@ mod tests {
             !lower.contains("from memories "),
             "raw table still present: {out}"
         );
+    }
+
+    #[test]
+    fn forbidden_tables_are_refused_however_they_are_spelled() {
+        for sql in [
+            "SELECT * FROM memory_acl_sets",
+            "SELECT * FROM main.memory_acl_sets",
+            "SELECT * FROM \"Memory_ACL_Sets\"",
+            "SELECT m.id FROM memories m JOIN memory_acl_sets s ON s.set_id = m.acl_set",
+            "WITH x AS (SELECT * FROM memory_acl_sets) SELECT * FROM x",
+            "SELECT * FROM memories WHERE acl_set IN (SELECT set_id FROM memory_acl_sets)",
+        ] {
+            assert!(
+                reject_tables(sql, &["memory_acl_sets"]).is_err(),
+                "not refused: {sql}"
+            );
+        }
+        assert!(reject_tables("SELECT * FROM memories", &["memory_acl_sets"]).is_ok());
+        // Unparseable SQL: refused only when it names the table.
+        assert!(reject_tables("FROM memory_acl_sets SELECT ((", &["memory_acl_sets"]).is_err());
+        assert!(reject_tables("PRAGMA database_list", &["memory_acl_sets"]).is_ok());
     }
 
     #[test]

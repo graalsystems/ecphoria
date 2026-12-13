@@ -47,6 +47,13 @@ docker run -d --name ecphoria -p 5432:5432 -p 8432:8432 -v ecphoria-data:/data \
   ghcr.io/graalsystems/ecphoria:latest
 ```
 
+### French or mixed-language corpora
+
+Set `[memory.lexical] profile = "multilingual"` for plural/feminine/verb-form matching and accent
+folding in French, and use a multilingual embedding model (e5, with the `query: ` / `passage: `
+prefixes the server derives from the model name). Details and limits: `docs/deployment.md`, "Multilingual
+search". Not measured on a real multilingual corpus or model here.
+
 ### Configuration that matters for this workload
 
 ```toml
@@ -294,6 +301,31 @@ nothing.
 
 The CLI reads `ECPHORIA_API_KEY` (or `ECPHORIA_TOKEN`).
 
+## Per-document permissions (a knowledge index over someone else's content)
+
+When the corpus is another system's content (a wiki, a drive, a ticket tracker) Ecphoria is the
+*index*, not the authority: the source decides who may read a document, Ecphoria enforces that
+decision on every read. The wire shape is the [Documents API](./api-reference.md#documents-api-batch-permissions-search-read).
+
+- **Write**: `POST /api/v1/documents/batch` with a per-document `acl` (a list of opaque principal
+  strings: user ids, group ids, whatever the source uses; Ecphoria never interprets them), `facets`
+  (`source`, `container`, `lang`, `modified_at`, `labels`, ...) and the text. `acl: null` (or absent)
+  is unrestricted, `acl: []` is nobody. A permission change on unchanged text goes through
+  `POST /api/v1/documents/acl` and is effective in both arms immediately, with no re-embedding.
+- **Read**: `POST /api/v1/documents/search` with a `service` key, naming the end user's principals
+  (`principals` in the body or `X-Ecphoria-Principals`). A reader with no principals sees only the
+  unrestricted documents. The filter is applied inside the lexical arm (FTS5 candidates are
+  enumerated best-first until enough permitted ones are found) and inside the vector arm (an
+  attribute filter evaluated during the graph walk), so a restrictive view costs latency, not
+  recall; an entry the index has no attributes for is treated as not permitted.
+- **Not for the index to decide**: group membership. The caller resolves a user to principals and
+  states them; a stale resolution on the caller's side is a stale answer here.
+
+Sizing and latency of this path at 200k and 1M sections are in [`benchmarks-kb.md`](benchmarks-kb.md#scale-and-acls-synthetic-corpus).
+Restart cost is mostly the vector index, which is saved to disk and verified on load
+([deployment.md](./deployment.md#memory--vector-index)); the lexical index is kept across a clean
+restart and rebuilt, in bounded transactions, after a crash or a profile change.
+
 ## Known limits
 
 - **Backfill must be oldest-first** (above).
@@ -304,6 +336,17 @@ The CLI reads `ECPHORIA_API_KEY` (or `ECPHORIA_TOKEN`).
   `/memories/batch` call are both stored; contradiction resolution by subject is unaffected.
 - **Cluster mode has no batched write path.** `/memories/batch` falls back to per-memory Raft
   replication — correct, but without the speedup. Bulk imports should target a single node.
+- **The vector arm is approximate; permissions are not.** The ACL is checked on every candidate
+  (nothing outside the reader's principals is returned, measured: 0 leaks in the scale benchmark),
+  but a very selective view can miss some of its best vectors: recall@10 against an exact search
+  inside the visible set is 0.97 to 1.00 at 200k (f32), see the benchmark. Smaller scalar kinds
+  trade recall for memory (i8 is not recommended below that table's floor). When a reader can see at
+  most `memory.vector.exact_scan_below` vectors of a partition (5 000 by default; the bound comes
+  from the ACL sets it holds, or the containers it names), the arm does not walk the graph: it
+  ranks exactly those vectors, so below the threshold it is exact too.
+- **The default lexical profile's second stage reads English.** Under `multilingual` the FTS5
+  candidates stem per language, but the in-process rescoring still tokenizes with the default rules,
+  so a French inflection can be retrieved without being rescored as a match.
 - **Only Markdown is chunked.** PDFs and Office documents are stored as opaque attachments; their
   text is not extracted.
 - **No Jira or Confluence connector.** GitHub, Sentry, PagerDuty and Slack have webhook

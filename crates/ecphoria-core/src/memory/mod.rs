@@ -1,10 +1,14 @@
+pub mod acl;
 pub mod cognition;
 pub mod episodic;
 pub mod facts;
 pub mod graph_analytics;
 pub mod lexical;
+pub mod lexical_ml;
 pub mod migrations;
 pub mod query_log;
 pub mod schema;
 pub mod semantic;
 pub mod state;
+pub mod stopwords;
+pub mod vector_persist;

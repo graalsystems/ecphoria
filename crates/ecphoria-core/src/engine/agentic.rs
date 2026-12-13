@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 
+use crate::memory::acl::{AclView, SearchFilter};
 use crate::memory::cognition::MemoryScope;
 use crate::memory::episodic::Event;
 use crate::runtime::{Run, RunPatch, RunReplicator, RunStatus, ToolExecutor, WorkflowNode};
@@ -777,7 +778,19 @@ impl EcphoriaEngine {
             let trimmed = reply.trim().to_string();
             if let Some(q) = trimmed.strip_prefix("TOOL search:") {
                 let q = q.trim();
-                let hits = self.memory_search(q, &scope, 5).await.unwrap_or_default();
+                // An engine-driven run has no person behind it, so it holds no principals: it sees
+                // unrestricted rows only (and the journaled results above replay as recorded).
+                let hits = self
+                    .memory_search_with_view(
+                        q,
+                        &scope,
+                        5,
+                        &SearchFilter::default(),
+                        None,
+                        &AclView::unrestricted_only(),
+                    )
+                    .await
+                    .unwrap_or_default();
                 let results: Vec<String> = hits.iter().map(|h| h.memory.content.clone()).collect();
                 self.run_log_step(
                     run_id,

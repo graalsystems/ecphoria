@@ -38,6 +38,8 @@ axum-extra = { version = "0.10", features = ["typed-header"] }
 tower = { version = "0.5" }
 tower-http = { version = "0.6", features = ["cors", "trace", "compression-gzip", "timeout"] }
 hyper = { version = "1" }
+# Per-connection serving for the TLS listener (the same crate axum::serve is built on).
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "server-graceful", "service", "http1", "http2"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 
 # gRPC
@@ -121,6 +123,9 @@ rand = { version = "0.10" }
 # Regex — fact-subject grammars and the small JSON Schema validator (`memory::schema`).
 # Already in the tree transitively; declared here so the version is pinned in one place.
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl"] }
+
+# Snowball stemmers for the multilingual lexical profile (MIT / BSD-3-Clause).
+rust-stemmers = { version = "1" }
 
 # SQL parsing (visitor feature: AST rewriting for tenant scoping)
 sqlparser = { version = "0.53", features = ["visitor"] }

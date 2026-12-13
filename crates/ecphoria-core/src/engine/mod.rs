@@ -7,6 +7,7 @@ use crate::embedding::openai::OpenAiProvider;
 use crate::embedding::EmbeddingProvider;
 use crate::ingest::IngestPipeline;
 use crate::llm::CompletionProvider;
+use crate::memory::acl::{AclView, SearchFilter};
 use crate::memory::cognition::{
     Memory, MemoryAdd, MemoryHit, MemoryInput, MemoryOutcome, MemoryRow, MemoryScope, MemoryState,
     MemoryStore,
@@ -14,7 +15,9 @@ use crate::memory::cognition::{
 use crate::memory::episodic::{EpisodicStore, Event, EventCursor};
 use crate::memory::lexical::LexicalIndex;
 use crate::memory::query_log::{QueryLogger, QueryRecord};
-use crate::memory::semantic::{ScopedVectorIndex, SearchResult, SemanticEntry, SemanticStore};
+use crate::memory::semantic::{
+    EntryAttrs, ScopedVectorIndex, SearchResult, SemanticEntry, SemanticStore, VectorFilter,
+};
 use crate::memory::state::StateStore;
 use crate::query::{QueryExecutor, QueryPlanner};
 use crate::rerank::Reranker;
@@ -57,6 +60,20 @@ pub struct DocumentIngestResult {
     pub confirmed: usize,
     /// Sections that vanished from the source and were expired.
     pub removed: usize,
+    /// Of the `confirmed` sections, those whose text was identical but whose ACL, facets or
+    /// metadata changed and were updated in place (no new version, embedding untouched).
+    pub updated: usize,
+}
+
+/// One page of [`EcphoriaEngine::memory_reembed_page`].
+#[derive(Debug, Default)]
+pub struct MemoryReembedPage {
+    /// The memories whose fresh vectors are to be applied (nothing is written yet).
+    pub rows: Vec<MemoryRow>,
+    /// Memories read in this page (including those whose embedding failed).
+    pub scanned: usize,
+    /// Where the next page starts; `None` once the walk reached its end.
+    pub next: Option<EventCursor>,
 }
 
 /// One page of [`EcphoriaEngine::reindex_unembedded_page`].
@@ -138,6 +155,15 @@ pub enum FeedbackAction {
     Retire(Vec<uuid::Uuid>),
 }
 
+/// What boot decided about the lexical index file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LexicalBoot {
+    /// The file was complete as of the table's current fingerprint: kept as it is.
+    Current,
+    /// The file could not be trusted (reason given) and was refilled from the table.
+    Rebuilt { reason: String, rows: usize },
+}
+
 /// Top-level engine that owns all subsystems of the Ecphoria context lake.
 pub struct EcphoriaEngine {
     config: CoreConfig,
@@ -148,9 +174,22 @@ pub struct EcphoriaEngine {
     memory_store: Arc<MemoryStore>,
     /// Vector index over memories only (kept separate from event embeddings).
     memory_index: Arc<ScopedVectorIndex>,
+    /// How `memory_index` was obtained at boot (loaded from a saved file, or rebuilt and why).
+    vector_boot: VectorBoot,
+    /// `memory_index.mutations()` as of the last save (or of boot, when nothing needed saving).
+    vector_saved_mutations: std::sync::atomic::AtomicU64,
+    vector_saved_at: parking_lot::Mutex<std::time::Instant>,
+    /// `memory_index.replaced()` as last looked at (see `note_vector_replacements`).
+    vector_replaced_seen: std::sync::atomic::AtomicU64,
+    /// The lexical index lives in a file (not `:memory:`), so a clean-shutdown marker can be kept.
+    lexical_file_backed: bool,
+    /// What boot did with the lexical index file.
+    lexical_boot: LexicalBoot,
     /// Inverted (FTS5) index over memories — the lexical arm of hybrid retrieval. Advisory: it
     /// yields candidate ids that are re-read from `memory_store` under the active/scope filter.
     lexical_index: Arc<LexicalIndex>,
+    /// Parsed `memory.lexical` settings, used by the second stage under the multilingual profile.
+    lexical_ml: crate::memory::lexical_ml::MlConfig,
     /// Records searches so retrieval quality can be measured against real questions rather than
     /// hand-written ones. `None` unless `memory.query_log.enabled`.
     query_log: Option<QueryLogger>,
@@ -204,11 +243,15 @@ impl EcphoriaEngine {
         // Initialize episodic store (file-backed or in-memory DuckDB)
         let episodic_path = Path::new(&config.memory.episodic.db_path);
         let episodic = Arc::new(
-            EpisodicStore::open(episodic_path, config.memory.episodic.read_pool_size)
-                .unwrap_or_else(|e| {
-                    tracing::warn!(error = %e, "falling back to in-memory episodic store");
-                    EpisodicStore::new()
-                }),
+            EpisodicStore::open(episodic_path, config.memory.episodic.read_pool_size).map_err(
+                |e| {
+                    tracing::error!(
+                        error = %e, path = %episodic_path.display(),
+                        "the episodic store cannot be opened; refusing to start on an empty one"
+                    );
+                    e
+                },
+            )?,
         );
         if config.memory.episodic.db_path != ":memory:" {
             tracing::info!(path = %config.memory.episodic.db_path, "episodic store: file-backed");
@@ -225,7 +268,21 @@ impl EcphoriaEngine {
                 && !index_dir.is_empty()
                 && index_dir != ":memory:"
             {
-                SemanticStore::load(std::path::Path::new(index_dir)).ok()
+                match read_saved_event_index(Path::new(index_dir)) {
+                    SavedEventIndex::Loaded(s) => Some(*s),
+                    // A first start: an empty index is the right answer, not a failure to report.
+                    SavedEventIndex::Absent => None,
+                    SavedEventIndex::Unreadable(e) => {
+                        // Rebuildable: events re-embed on demand, so carry on with an empty index.
+                        tracing::error!(
+                            error = %e, path = %index_dir,
+                            "the event vector index cannot be reloaded; starting with an empty one"
+                        );
+                        metrics::counter!("ecphoria_index_open_failures_total", "index" => "event_vector")
+                            .increment(1);
+                        None
+                    }
+                }
             } else {
                 None
             };
@@ -241,54 +298,83 @@ impl EcphoriaEngine {
 
         // Initialize state store
         let state_path = Path::new(&config.memory.state.db_path);
-        let state = Arc::new(StateStore::open(state_path).unwrap_or_else(|_| {
-            tracing::warn!("falling back to in-memory state store");
-            StateStore::new()
-        }));
+        let state = Arc::new(StateStore::open(state_path).map_err(|e| {
+            tracing::error!(
+                error = %e, path = %state_path.display(),
+                "the state store cannot be opened; refusing to start on an empty one"
+            );
+            e
+        })?);
 
         // Initialize memory-cognition store (bi-temporal facts) + its dedicated vector index
         let memory_path = Path::new(&config.memory.cognition.db_path);
+        // A store that cannot be opened is a start-up error, never an empty one in memory: the
+        // file is locked by another process, unreadable, or a migration failed. Carrying on would
+        // serve an empty knowledge base, lose every write at the next restart, and reconcile the
+        // on-disk indexes (lexical, vectors) against a table with no rows, emptying them.
         let memory_store = Arc::new(
-            MemoryStore::open(memory_path, config.memory.cognition.read_pool_size).unwrap_or_else(
+            MemoryStore::open(memory_path, config.memory.cognition.read_pool_size).map_err(
                 |e| {
-                    tracing::warn!(error = %e, "falling back to in-memory cognition store");
-                    MemoryStore::new()
+                    tracing::error!(
+                        error = %e, path = %memory_path.display(),
+                        "the cognition store cannot be opened; refusing to start on an empty one"
+                    );
+                    e
                 },
-            ),
+            )?,
         );
         // Vector index for memories, partitioned by exact scope so per-scope recall isn't starved
         // by a global top-K post-filter (see [`ScopedVectorIndex`]).
-        let memory_index = Arc::new(ScopedVectorIndex::with_dimension(
-            config.embedding.dimension,
-        ));
-        // Rebuild the in-memory vector index from persisted embeddings (no provider call).
-        match memory_store.load_active_with_embeddings().await {
-            Ok(rows) => {
-                let n = rows.len();
-                for (mem, emb) in rows {
-                    let key = crate::memory::cognition::scope_partition_key(&mem.scope);
-                    let _ = memory_index.upsert(&key, &mem.to_semantic_entry(emb)).await;
-                }
-                if n > 0 {
-                    tracing::info!(memories = n, "rebuilt memory vector index from disk");
-                }
-            }
-            Err(e) => tracing::warn!(error = %e, "failed to rebuild memory index"),
-        }
+        // Load the saved vector index when there is a verified one, rebuild from the persisted
+        // embeddings otherwise (no provider call), then reconcile it with the table either way.
+        let (memory_index, vector_boot) =
+            vector_boot::boot_memory_index(&config, &memory_store).await;
+        memory_index.set_exact_scan_below(config.memory.vector.exact_scan_below);
+        let vector_replaced_seen = std::sync::atomic::AtomicU64::new(memory_index.replaced());
+        let vector_saved_mutations = std::sync::atomic::AtomicU64::new(match &vector_boot {
+            // Loaded and nothing to patch: the file already describes this index.
+            VectorBoot::Loaded(r) if r.inserted == 0 && r.removed == 0 => memory_index.mutations(),
+            _ => 0,
+        });
 
         // Inverted index for the lexical arm. Lives beside the cognition DuckDB file (or in
         // memory when that is), and is rebuilt from it — DuckDB stays the single source of truth,
         // so a deleted or corrupt index file costs a rebuild, never data.
         let lexical_index = Arc::new(
-            LexicalIndex::open(&Self::lexical_index_path(&config.memory.cognition.db_path))
-                .unwrap_or_else(|e| {
-                    tracing::warn!(error = %e, "falling back to in-memory lexical index");
-                    LexicalIndex::in_memory().expect("in-memory lexical index")
-                }),
+            LexicalIndex::open_with(
+                &Self::lexical_index_path(&config.memory.cognition.db_path),
+                &config.memory.lexical,
+            )
+            .unwrap_or_else(|e| {
+                tracing::error!(
+                    error = %e,
+                    path = %Self::lexical_index_path(&config.memory.cognition.db_path).display(),
+                    "the lexical index cannot be opened; falling back to an in-memory one"
+                );
+                metrics::counter!("ecphoria_index_open_failures_total", "index" => "lexical")
+                    .increment(1);
+                LexicalIndex::open_with(Path::new(":memory:"), &config.memory.lexical)
+                    .expect("in-memory lexical index")
+            }),
         );
-        if let Err(e) = Self::rebuild_lexical_index(&memory_store, &lexical_index).await {
-            tracing::warn!(error = %e, "failed to rebuild lexical index");
-        }
+        let lexical_ml = crate::memory::lexical_ml::MlConfig::from_config(&config.memory.lexical);
+        let lexical_file_backed = config.memory.cognition.db_path != ":memory:";
+        let lexical_boot = match Self::boot_lexical_index(
+            &memory_store,
+            &lexical_index,
+            lexical_file_backed,
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to rebuild lexical index");
+                LexicalBoot::Rebuilt {
+                    reason: format!("failed: {e}"),
+                    rows: 0,
+                }
+            }
+        };
 
         // Search telemetry. Off unless configured: a query is text a human typed.
         let query_log = config.memory.query_log.enabled.then(|| {
@@ -519,10 +605,13 @@ impl EcphoriaEngine {
         // Ecphoria opens no runtime database at all, rather than opening one nothing writes to.
         #[cfg(feature = "agentic")]
         let runs = Arc::new(
-            RunStore::open(Path::new(&config.runtime.db_path)).unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "falling back to in-memory run store");
-                RunStore::new()
-            }),
+            RunStore::open(Path::new(&config.runtime.db_path)).map_err(|e| {
+                tracing::error!(
+                    error = %e, path = %config.runtime.db_path,
+                    "the run store cannot be opened; refusing to start on an empty one"
+                );
+                e
+            })?,
         );
 
         // Initialize ingest pipeline (keep a reference to embedding for embed-and-search)
@@ -561,7 +650,14 @@ impl EcphoriaEngine {
             state,
             memory_store,
             memory_index,
+            vector_boot,
+            vector_saved_mutations,
+            vector_saved_at: parking_lot::Mutex::new(std::time::Instant::now()),
+            vector_replaced_seen,
+            lexical_file_backed,
+            lexical_boot,
             lexical_index,
+            lexical_ml,
             query_log,
             modal: crate::memory::semantic::MultiModalStore::new(),
             ingest,
@@ -600,34 +696,84 @@ impl EcphoriaEngine {
 
     /// Rebuild the lexical index from DuckDB, the source of truth. Returns the number indexed.
     ///
-    /// Paged so a large corpus never materializes at once. Called on startup and by
-    /// `/admin/reindex`; safe to run at any time (it clears first, so it converges rather than
-    /// accumulating duplicates).
+    /// Keyset-paged (`id > last ORDER BY id`, an index range read, so a page costs the same at the
+    /// start and at the end of the corpus) with one SQLite transaction per page, so a large
+    /// corpus is neither materialized at once nor committed row by row. Called on startup when
+    /// the on-disk index cannot be trusted and by `/admin/reindex`; safe to run at any time (it
+    /// clears first, so it converges rather than accumulating duplicates).
     async fn rebuild_lexical_index(store: &MemoryStore, index: &LexicalIndex) -> Result<usize> {
-        const PAGE: usize = 2_000;
+        const PAGE: usize = 5_000;
         index.clear()?;
-        let mut offset = 0usize;
+        let mut after: Option<String> = None;
         let mut total = 0usize;
         loop {
-            let page = store.lexical_page(offset, PAGE).await?;
-            if page.is_empty() {
-                break;
-            }
+            let (page, last) = store.lexical_page_after(after.as_deref(), PAGE).await?;
+            let Some(last) = last else { break };
             let n = page.len();
-            for (id, scope, project, subject, content) in page {
-                let key = crate::memory::cognition::scope_partition_key(&scope);
-                index.upsert(id, &key, project.as_deref(), subject.as_deref(), &content)?;
-            }
+            index.upsert_batch(&page)?;
             total += n;
-            offset += n;
-            if n < PAGE {
-                break;
-            }
+            after = Some(last);
         }
         if total > 0 {
             tracing::info!(memories = total, "rebuilt lexical index from disk");
         }
         Ok(total)
+    }
+
+    /// Boot-time decision for the lexical index: keep the file as it is, or rebuild it.
+    ///
+    /// It is kept only when **all** of these hold, and rebuilt whenever one is in doubt: the file
+    /// was not migrated (layout version and profile match: `LexicalIndex::open_with`), the
+    /// previous run ended cleanly and left its "complete as of fingerprint F" marker, F equals
+    /// the fingerprint of the table now (row count, newest `updated_at`, a hash over each row's
+    /// version, scope, subject, ACL set and facets), and the row count is what the index holds.
+    /// A crash leaves no marker (it is removed as soon as it is read), so a crash rebuilds.
+    async fn boot_lexical_index(
+        store: &MemoryStore,
+        index: &LexicalIndex,
+        file_backed: bool,
+    ) -> Result<LexicalBoot> {
+        let marker = index.take_clean_marker();
+        let verdict = if !file_backed {
+            Some("the index is in memory".to_string())
+        } else if index.was_migrated() {
+            Some("layout or profile changed".to_string())
+        } else {
+            match marker {
+                None => Some("no clean-shutdown marker".to_string()),
+                Some(m) => {
+                    let now = store.lexical_fingerprint().await?;
+                    let rows = now.split(':').next().and_then(|n| n.parse::<usize>().ok());
+                    if now != m {
+                        Some("the store changed since the index was last complete".to_string())
+                    } else if rows != Some(index.len()) {
+                        Some("the index holds a different number of rows".to_string())
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+        match verdict {
+            None => {
+                tracing::info!(rows = index.len(), "lexical index is current: not rebuilt");
+                Ok(LexicalBoot::Current)
+            }
+            Some(reason) => {
+                let t0 = std::time::Instant::now();
+                let n = Self::rebuild_lexical_index(store, index).await?;
+                tracing::info!(
+                    %reason, rows = n, elapsed_ms = t0.elapsed().as_millis() as u64,
+                    "lexical index rebuilt"
+                );
+                Ok(LexicalBoot::Rebuilt { reason, rows: n })
+            }
+        }
+    }
+
+    /// What boot did with the lexical index file (kept as current, or rebuilt and why).
+    pub fn lexical_boot(&self) -> &LexicalBoot {
+        &self.lexical_boot
     }
 
     /// Rebuild the lexical index on demand (admin reindex).
@@ -750,6 +896,17 @@ impl EcphoriaEngine {
     /// ecphoria_state('agent_id', 'key') looks up a state key.
     /// Enforces the configured query timeout.
     pub async fn query_sql(&self, sql: &str) -> Result<Vec<serde_json::Value>> {
+        self.query_sql_with_view(sql, &AclView::Bypass).await
+    }
+
+    /// [`Self::query_sql`] for a caller with a view. SQL callers cannot assert principals, so
+    /// anything but [`AclView::Bypass`] reads only the rows that carry no ACL (and the edges and
+    /// attachments of such rows); see [`MemoryStore::query_sql_view`].
+    pub async fn query_sql_with_view(
+        &self,
+        sql: &str,
+        view: &AclView,
+    ) -> Result<Vec<serde_json::Value>> {
         let plan = QueryPlanner::plan(sql)?;
         let max_rows = self.config.query.max_rows;
         let timeout = std::time::Duration::from_millis(self.config.query.timeout_ms);
@@ -760,7 +917,8 @@ impl EcphoriaEngine {
             self.state.clone(),
             self.embedding.clone(),
         )
-        .with_memory(self.memory_store.clone());
+        .with_memory(self.memory_store.clone())
+        .with_view(view.clone());
 
         tokio::time::timeout(timeout, executor.execute(plan, max_rows))
             .await
@@ -774,6 +932,17 @@ impl EcphoriaEngine {
         sql: &str,
         tenant: &str,
     ) -> Result<Vec<serde_json::Value>> {
+        self.query_sql_for_tenant_with_view(sql, tenant, &AclView::Bypass)
+            .await
+    }
+
+    /// [`Self::query_sql_for_tenant`] for a caller with a view (see [`Self::query_sql_with_view`]).
+    pub async fn query_sql_for_tenant_with_view(
+        &self,
+        sql: &str,
+        tenant: &str,
+        view: &AclView,
+    ) -> Result<Vec<serde_json::Value>> {
         let plan = QueryPlanner::plan(sql)?;
         let max_rows = self.config.query.max_rows;
         let timeout = std::time::Duration::from_millis(self.config.query.timeout_ms);
@@ -785,6 +954,7 @@ impl EcphoriaEngine {
             self.embedding.clone(),
         )
         .with_memory(self.memory_store.clone())
+        .with_view(view.clone())
         .with_tenant(tenant);
 
         tokio::time::timeout(timeout, executor.execute(plan, max_rows))
@@ -1144,6 +1314,14 @@ impl EcphoriaEngine {
 
     // ── Embed & Search ────────────────────────────────────────────────
 
+    /// Use `provider` for embedding documents and queries (instead of the one `embedding.provider`
+    /// names): an embedder owned by the host application, or the synthetic one of the scale
+    /// benchmark. Its dimension must equal `embedding.dimension`, which sizes the vector index.
+    pub fn with_embedding_provider(mut self, provider: Arc<dyn EmbeddingProvider>) -> Self {
+        self.embedding = Some(provider);
+        self
+    }
+
     /// Test-only: inject an embedding provider after construction so cognition paths that require
     /// vectors (semantic dedup/merge) can be exercised without a live Ollama/OpenAI backend.
     #[cfg(test)]
@@ -1394,8 +1572,20 @@ impl EcphoriaEngine {
     /// for memory *n* depend on the effects of memories *0..n*.
     pub async fn memory_plan_with_embedding(
         &self,
+        input: MemoryInput,
+        embedding: Option<Vec<f32>>,
+    ) -> Result<(MemoryAdd, Vec<MemoryRow>)> {
+        self.memory_plan_hinted(input, embedding, None).await
+    }
+
+    /// [`Self::memory_plan_with_embedding`] with the active rows of the input's
+    /// `(scope, subject, project)` already looked up by the caller (newest valid-time first), so a
+    /// batch planner reads them in one statement instead of one per input. `None` looks them up.
+    pub(crate) async fn memory_plan_hinted(
+        &self,
         mut input: MemoryInput,
         embedding: Option<Vec<f32>>,
+        known_actives: Option<Vec<Memory>>,
     ) -> Result<(MemoryAdd, Vec<MemoryRow>)> {
         if input.scope.tenant_id.is_empty() {
             input.scope.tenant_id = "default".into();
@@ -1418,15 +1608,85 @@ impl EcphoriaEngine {
 
         // 1. Subject-based contradiction resolution (authoritative, no embedding required).
         if let Some(subject) = input.subject.clone() {
-            let actives = self
-                .memory_store
-                .find_active_by_subject(&input.scope, &subject, input.project.as_deref())
-                .await?;
+            let actives = match known_actives {
+                Some(a) => a,
+                None => {
+                    self.memory_store
+                        .find_active_by_subject(&input.scope, &subject, input.project.as_deref())
+                        .await?
+                }
+            };
             if let Some(existing) = actives.first() {
+                // Document sections (`mem_type = "chunk"`) are written by a corpus loader that
+                // states the section's audience, facets and metadata *in full* on every write:
+                // what it sends replaces what is stored. Any other writer that sends no ACL is
+                // not saying "unrestricted", it is not saying anything, so a restricted row keeps
+                // its audience (never widened by a write that did not mention it).
+                let is_doc = input.mem_type.as_deref() == Some("chunk");
+                let audience = |existing_acl: &Option<Vec<String>>| -> Option<Vec<String>> {
+                    if is_doc || input.acl.is_some() {
+                        input
+                            .acl
+                            .as_deref()
+                            .map(crate::memory::acl::normalize_principals)
+                    } else {
+                        existing_acl.clone()
+                    }
+                };
                 if existing.content.trim() == input.content.trim() {
-                    // Confirmed: bump importance + version; preserve the existing embedding when
-                    // we couldn't re-embed (else upsert_raw would NULL the stored vector).
+                    // Confirmed. The text is the same, but the *envelope* may not be: a new ACL,
+                    // new facets or new metadata on identical text update the row in place — same
+                    // id, no new version, no supersession, embedding untouched.
                     let mut m = existing.clone();
+                    let new_acl = audience(&existing.acl);
+                    let new_facets = if is_doc || !input.facets.is_empty() {
+                        input.facets.clone()
+                    } else {
+                        existing.facets.clone()
+                    };
+                    // Metadata is replaced for a document section only (its loader states it in
+                    // full). A memory confirmed by an identical write keeps the metadata it has,
+                    // as it always did: the second writer's provenance must not erase the first's.
+                    let new_meta = if is_doc {
+                        input.metadata.clone()
+                    } else {
+                        existing.metadata.clone()
+                    };
+                    let envelope_changed = new_acl != existing.acl
+                        || new_facets != existing.facets
+                        || new_meta != existing.metadata
+                        || (is_doc && input.project != existing.project);
+                    if is_doc && !envelope_changed {
+                        // A reload of an unchanged document writes nothing at all.
+                        return Ok((
+                            MemoryAdd {
+                                memory: m,
+                                outcome: MemoryOutcome::Confirmed,
+                            },
+                            Vec::new(),
+                        ));
+                    }
+                    m.acl = new_acl;
+                    m.facets = new_facets;
+                    m.metadata = new_meta;
+                    if is_doc {
+                        m.project = input.project.clone();
+                        m.updated_at = chrono::Utc::now();
+                        // The vector is not carried: the apply path keeps the stored one for a
+                        // row whose text is unchanged (see `preserve_embeddings`).
+                        return Ok((
+                            MemoryAdd {
+                                memory: m.clone(),
+                                outcome: MemoryOutcome::Confirmed,
+                            },
+                            vec![MemoryRow {
+                                memory: m,
+                                embedding: None,
+                            }],
+                        ));
+                    }
+                    // Preserve the existing embedding when we couldn't re-embed (else upsert_raw
+                    // would NULL the stored vector). Importance and version are reinforced.
                     m.importance = importance.max(existing.importance);
                     m.version += 1;
                     m.updated_at = chrono::Utc::now();
@@ -1452,9 +1712,12 @@ impl EcphoriaEngine {
                 if cog.contradiction_review {
                     let mut mem = Memory::new(input.scope.clone(), input.content.clone());
                     mem.subject = Some(subject);
+                    mem.project = input.project.clone();
                     mem.importance = importance;
                     mem.source_event_ids = input.source_event_ids.clone();
                     mem.metadata = input.metadata.clone();
+                    mem.acl = audience(&existing.acl);
+                    mem.facets = input.facets.clone();
                     if let Some(t) = &input.mem_type {
                         mem.mem_type = t.clone();
                     }
@@ -1498,6 +1761,11 @@ impl EcphoriaEngine {
                 mem.valid_from = valid_at;
                 mem.source_event_ids = input.source_event_ids.clone();
                 mem.metadata = input.metadata.clone();
+                // The new version carries the audience of the new write — a document write states
+                // it; any other writer that states none inherits the row it replaces, so it can
+                // never turn a restricted section into an open one by omission.
+                mem.acl = audience(&actives[0].acl);
+                mem.facets = input.facets.clone();
                 if let Some(t) = &input.mem_type {
                     mem.mem_type = t.clone();
                 }
@@ -1515,8 +1783,36 @@ impl EcphoriaEngine {
             }
         } else if let Some(emb) = embedding.as_deref() {
             // 2. Semantic dedup/merge (subjectless facts, only when embeddings are available).
-            let hits = self.memory_index_search(emb, &input.scope, 1).await?;
-            if let Some(top) = hits.first() {
+            // A near-duplicate is only a duplicate *within the same audience*: merging a new
+            // unrestricted fact into a restricted row would hide it from everyone else, and
+            // merging a restricted one into an open row would publish it. So the candidate must
+            // carry the same ACL as the input (none ⇒ unrestricted rows only).
+            let dedup_view = match input.acl.as_deref() {
+                None => AclView::unrestricted_only(),
+                Some(acl) => AclView::Allowed(std::collections::HashSet::from([
+                    crate::memory::acl::acl_set_id(acl),
+                ])),
+            };
+            let hits = self
+                .memory_index_search(
+                    emb,
+                    &input.scope,
+                    // A restricted input's view also admits unrestricted rows (they are visible to
+                    // everyone), which may out-rank the one same-audience row: look past them.
+                    if input.acl.is_some() { 16 } else { 1 },
+                    &SearchFilter::default(),
+                    &dedup_view,
+                )
+                .await?;
+            let same_audience = |m: &Memory| match (input.acl.as_deref(), m.acl.as_deref()) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    crate::memory::acl::normalize_principals(a)
+                        == crate::memory::acl::normalize_principals(b)
+                }
+                _ => false,
+            };
+            if let Some(top) = hits.iter().find(|h| same_audience(&h.memory)) {
                 if top.score >= cog.dedup_threshold {
                     // Bi-temporal merge: rather than overwriting the old row's content in place
                     // (which would erase the prior text with no trace), close the old row as
@@ -1552,6 +1848,8 @@ impl EcphoriaEngine {
                     }
                     mem.source_event_ids = src;
                     mem.metadata = input.metadata.clone();
+                    mem.acl = input.acl.clone();
+                    mem.facets = input.facets.clone();
                     if let Some(t) = &input.mem_type {
                         mem.mem_type = t.clone();
                     }
@@ -1585,6 +1883,8 @@ impl EcphoriaEngine {
         }
         mem.source_event_ids = input.source_event_ids.clone();
         mem.metadata = input.metadata.clone();
+        mem.acl = input.acl.clone();
+        mem.facets = input.facets.clone();
         if let Some(t) = &input.mem_type {
             mem.mem_type = t.clone();
         }
@@ -1692,14 +1992,46 @@ impl EcphoriaEngine {
         Ok(adds)
     }
 
+    /// Give an active row that carries no vector the one already stored for the same text.
+    ///
+    /// A row without a vector is how an **in-place update** (a new ACL or new facets on identical
+    /// text) travels: shipping the embedding through the Raft log for a permission change would
+    /// make an ACL refresh as heavy as a re-ingest. `INSERT OR REPLACE` would otherwise null the
+    /// stored vector, and the vector index would never learn the row's new attributes. Every node
+    /// holds the same previous row (it applied the same log), so every node resolves the same
+    /// vector — the replay stays deterministic. A row whose text changed gets nothing.
+    async fn preserve_embeddings(&self, mut rows: Vec<MemoryRow>) -> Result<Vec<MemoryRow>> {
+        let wanting: Vec<&Memory> = rows
+            .iter()
+            .filter(|r| r.embedding.is_none() && r.memory.state == MemoryState::Active)
+            .map(|r| &r.memory)
+            .collect();
+        if wanting.is_empty() {
+            return Ok(rows);
+        }
+        let mut found = self
+            .memory_store
+            .embeddings_for_same_content(&wanting)
+            .await?;
+        if found.is_empty() {
+            return Ok(rows);
+        }
+        for row in &mut rows {
+            if row.embedding.is_none() && row.memory.state == MemoryState::Active {
+                row.embedding = found.remove(&row.memory.id);
+            }
+        }
+        Ok(rows)
+    }
+
     /// Batched [`Self::memory_apply_rows`]: one DuckDB transaction, one lexical transaction, and
     /// the vector index updated per row (USearch has no batch API and is already in-memory).
     async fn memory_apply_rows_batch(&self, rows: Vec<MemoryRow>) -> Result<u64> {
         if rows.is_empty() {
             return Ok(0);
         }
+        let rows = self.preserve_embeddings(rows).await?;
         self.memory_store.upsert_raw_batch(&rows).await?;
-
         let mut lexical_upserts: Vec<crate::memory::lexical::LexicalEntry> = Vec::new();
         for row in &rows {
             let scope_key = crate::memory::cognition::scope_partition_key(&row.memory.scope);
@@ -1712,7 +2044,11 @@ impl EcphoriaEngine {
                         // anywhere saying why.
                         if let Err(e) = self
                             .memory_index
-                            .upsert(&scope_key, &row.memory.to_semantic_entry(emb.clone()))
+                            .upsert_with_attrs(
+                                &scope_key,
+                                &row.memory.to_semantic_entry(emb.clone()),
+                                EntryAttrs::from_memory(&row.memory),
+                            )
                             .await
                         {
                             metrics::counter!("ecphoria_memory_vector_index_failures_total")
@@ -1724,13 +2060,9 @@ impl EcphoriaEngine {
                             );
                         }
                     }
-                    lexical_upserts.push(crate::memory::lexical::LexicalEntry {
-                        id: row.memory.id,
-                        scope_key,
-                        project: row.memory.project.clone(),
-                        subject: row.memory.subject.clone(),
-                        content: row.memory.content.clone(),
-                    });
+                    lexical_upserts.push(crate::memory::lexical::LexicalEntry::from_memory(
+                        &row.memory,
+                    ));
                 }
                 _ => self.forget_indexes(row.memory.id).await,
             }
@@ -1740,6 +2072,7 @@ impl EcphoriaEngine {
             tracing::warn!(error = %e, rows = lexical_upserts.len(), "lexical batch upsert failed");
         }
         metrics::counter!("ecphoria_memories_added_total").increment(rows.len() as u64);
+        self.note_vector_replacements();
         Ok(rows.len() as u64)
     }
 
@@ -1812,6 +2145,8 @@ impl EcphoriaEngine {
                     mem_type: Some("chunk".into()),
                     valid_from,
                     project: project.clone(),
+                    acl: None,
+                    facets: Default::default(),
                 }
             })
             .collect();
@@ -1933,6 +2268,8 @@ impl EcphoriaEngine {
                     mem_type: Some("episodic".into()),
                     valid_from: Some(e.timestamp),
                     project: None,
+                    acl: None,
+                    facets: Default::default(),
                 })
             })
             .collect();
@@ -2042,6 +2379,7 @@ impl EcphoriaEngine {
     /// (active rows are (re)indexed when they carry an embedding; superseded/expired rows are
     /// removed from the index). Deterministic — used by both [`Self::memory_add`] and Raft apply.
     pub async fn memory_apply_rows(&self, rows: Vec<MemoryRow>) -> Result<u64> {
+        let rows = self.preserve_embeddings(rows).await?;
         let n = rows.len() as u64;
         for row in &rows {
             self.memory_store
@@ -2057,7 +2395,11 @@ impl EcphoriaEngine {
                         // anywhere saying why.
                         if let Err(e) = self
                             .memory_index
-                            .upsert(&scope_key, &row.memory.to_semantic_entry(emb.clone()))
+                            .upsert_with_attrs(
+                                &scope_key,
+                                &row.memory.to_semantic_entry(emb.clone()),
+                                EntryAttrs::from_memory(&row.memory),
+                            )
                             .await
                         {
                             metrics::counter!("ecphoria_memory_vector_index_failures_total")
@@ -2072,11 +2414,7 @@ impl EcphoriaEngine {
                     // Lexical index is best-effort (like the vector index): a failure degrades
                     // recall until the next reindex, it must never fail the write.
                     if let Err(e) = self.lexical_index.upsert(
-                        row.memory.id,
-                        &scope_key,
-                        row.memory.project.as_deref(),
-                        row.memory.subject.as_deref(),
-                        &row.memory.content,
+                        &crate::memory::lexical::LexicalEntry::from_memory(&row.memory),
                     ) {
                         tracing::warn!(error = %e, id = %row.memory.id, "lexical index upsert failed");
                     }
@@ -2112,24 +2450,58 @@ impl EcphoriaEngine {
                 }
             }
         }
+        self.note_vector_replacements();
         Ok(n)
     }
 
     /// Scoped semantic search over the memory vector index.
+    ///
+    /// `filter` and `view` are applied **inside** the k-NN (usearch `filtered_search`, driven by
+    /// the ACL set and facets stored beside each vector), so `k` permitted neighbours come back
+    /// even when the caller may see 1 % of the scope. Every candidate is then re-read from DuckDB
+    /// and checked **again** against the view and the filter: the index attributes are a cache, and
+    /// a stale one must never be able to show a row.
     async fn memory_index_search(
         &self,
         vector: &[f32],
         scope: &MemoryScope,
         k: usize,
+        filter: &SearchFilter,
+        view: &AclView,
     ) -> Result<Vec<MemoryHit>> {
         // The scope is the partition key: the search only ever traverses this scope's vectors, so
         // there is no oversample/post-filter (and no cross-scope starvation).
         let key = crate::memory::cognition::scope_partition_key(scope);
-        let results = self.memory_index.search(&key, vector, k).await?;
+        let vf = VectorFilter::new(view, filter);
+        let results = self
+            .memory_index
+            .search_with_filter(&key, vector, k, &vf)
+            .await?;
+        if results.is_empty() {
+            return Ok(Vec::new());
+        }
+        // One batched read for all candidates (`WHERE id IN (...)`, active rows of this exact
+        // scope that the view permits), then the same re-check as before. It used to be one
+        // `get` per hit.
+        let ids: Vec<uuid::Uuid> = results.iter().map(|r| r.entry.id).collect();
+        let mut rows: std::collections::HashMap<uuid::Uuid, _> = self
+            .memory_store
+            .get_active_by_ids(&ids, scope, view)
+            .await?
+            .into_iter()
+            .map(|m| (m.id, m))
+            .collect();
         let mut hits = Vec::with_capacity(results.len());
         for r in results {
-            if let Some(mem) = self.memory_store.get(r.entry.id).await? {
-                if mem.state == MemoryState::Active {
+            if let Some(mem) = rows.remove(&r.entry.id) {
+                if mem.state == MemoryState::Active
+                    && view.permits_acl(mem.acl.as_deref())
+                    && filter.matches_facets(
+                        mem.project.as_deref(),
+                        &mem.facets,
+                        mem.subject.as_deref(),
+                    )
+                {
                     hits.push(MemoryHit {
                         memory: mem,
                         score: r.score,
@@ -2140,6 +2512,21 @@ impl EcphoriaEngine {
             }
         }
         Ok(hits)
+    }
+
+    /// The vector arm alone: filtered k-NN in `scope`'s partition, candidates re-read from the
+    /// store and re-checked against `view` and `filter` (diagnostics and the scale benchmark; a
+    /// caller-facing search is [`Self::document_search`] / [`Self::memory_search_with_view`]).
+    pub async fn memory_vector_search(
+        &self,
+        vector: &[f32],
+        scope: &MemoryScope,
+        k: usize,
+        filter: &SearchFilter,
+        view: &AclView,
+    ) -> Result<Vec<MemoryHit>> {
+        self.memory_index_search(vector, scope, k, filter, view)
+            .await
     }
 
     /// Reciprocal Rank Fusion constant (standard default).
@@ -2198,9 +2585,34 @@ impl EcphoriaEngine {
         project: Option<&str>,
         min_similarity: Option<f32>,
     ) -> Result<Vec<MemoryHit>> {
+        let filter = SearchFilter {
+            project: project.map(str::to_string),
+            ..Default::default()
+        };
+        self.memory_search_with_view(query, scope, k, &filter, min_similarity, &AclView::Bypass)
+            .await
+    }
+
+    /// The caller-facing search: [`Self::memory_search_filtered`] for a caller with an [`AclView`]
+    /// and a [`SearchFilter`] (project + facets + path prefix).
+    ///
+    /// Both arms filter **before** candidate generation — the lexical index enumerates ranked
+    /// matches until it has enough *permitted* ones, the vector index runs a filtered k-NN — so a
+    /// selective view costs recall nowhere. Graph neighbours, the importance fallback and the
+    /// reranker's input are all filtered by the same view; nothing is pulled in by association.
+    /// [`AclView::Bypass`] is for internal callers only.
+    pub async fn memory_search_with_view(
+        &self,
+        query: &str,
+        scope: &MemoryScope,
+        k: usize,
+        filter: &SearchFilter,
+        min_similarity: Option<f32>,
+        view: &AclView,
+    ) -> Result<Vec<MemoryHit>> {
         let started = std::time::Instant::now();
         let outcome = self
-            .memory_search_inner(query, scope, k, project, min_similarity)
+            .memory_search_inner(query, scope, k, filter, min_similarity, view)
             .await;
         if let (Some(log), Ok((hits, matched))) = (&self.query_log, &outcome) {
             let top = hits.first();
@@ -2212,7 +2624,7 @@ impl EcphoriaEngine {
                 },
                 user_id: scope.user_id.clone(),
                 agent_id: scope.agent_id.clone(),
-                project: project.map(str::to_string),
+                project: filter.project.clone(),
                 query: Some(query.to_string()),
                 k,
                 results: hits.len(),
@@ -2228,6 +2640,32 @@ impl EcphoriaEngine {
         outcome.map(|(hits, _)| hits)
     }
 
+    /// The most important / most recent active memories the view permits and the filter matches
+    /// (the no-query and nothing-matched answers). A filter that cannot be pushed into the SQL
+    /// widens the fetch so facets do not empty a page that the corpus could fill.
+    async fn recent_permitted(
+        &self,
+        scope: &MemoryScope,
+        k: usize,
+        filter: &SearchFilter,
+        view: &AclView,
+    ) -> Result<Vec<Memory>> {
+        let fetch = if filter.is_empty() {
+            k
+        } else {
+            self.config.memory.cognition.retrieval_scan_cap.max(k)
+        };
+        let mut mems = self
+            .memory_store
+            .list_active_view(scope, fetch, view)
+            .await?;
+        mems.retain(|m| {
+            filter.matches_facets(m.project.as_deref(), &m.facets, m.subject.as_deref())
+        });
+        mems.truncate(k);
+        Ok(mems)
+    }
+
     /// Returns `(hits, matched)`. `matched` is false when neither the lexical nor the vector arm
     /// produced anything and the results are the importance/recency fallback — which is the
     /// difference between "here is your answer" and "here is something".
@@ -2236,13 +2674,19 @@ impl EcphoriaEngine {
         query: &str,
         scope: &MemoryScope,
         k: usize,
-        project: Option<&str>,
+        filter: &SearchFilter,
         min_similarity: Option<f32>,
+        view: &AclView,
     ) -> Result<(Vec<MemoryHit>, bool)> {
         use crate::memory::cognition::{lexical_rank, rrf_fuse_weighted};
 
+        let passes = |m: &Memory| {
+            view.permits_acl(m.acl.as_deref())
+                && filter.matches_facets(m.project.as_deref(), &m.facets, m.subject.as_deref())
+        };
+
         if query.trim().is_empty() || k == 0 {
-            let mems = self.memory_store.list_active(scope, k.max(1)).await?;
+            let mems = self.recent_permitted(scope, k.max(1), filter, view).await?;
             return Ok((
                 mems.into_iter()
                     .map(|memory| MemoryHit {
@@ -2293,37 +2737,45 @@ impl EcphoriaEngine {
         let scope_key = crate::memory::cognition::scope_partition_key(scope);
         let mut by_id: std::collections::HashMap<uuid::Uuid, Memory> =
             std::collections::HashMap::new();
-        let candidates: Vec<Memory> = match self
-            .lexical_index
-            .search(&scope_key, project, query, scan_cap)
-        {
-            Ok(ranked) if !ranked.is_empty() => {
-                let ids: Vec<uuid::Uuid> = ranked.into_iter().map(|(id, _)| id).collect();
-                // Re-read from DuckDB under the active + exact-scope filter: the index is
+        let max_examined = cog.retrieval_lexical_max_examined.max(scan_cap);
+        let candidates: Vec<Memory> = match self.lexical_index.search_filtered(
+            &scope_key,
+            filter,
+            view,
+            query,
+            scan_cap,
+            max_examined,
+        ) {
+            Ok(found) if !found.hits.is_empty() => {
+                let ids: Vec<uuid::Uuid> = found.hits.into_iter().map(|(id, _)| id).collect();
+                // Re-read from DuckDB under the active + exact-scope + ACL filter: the index is
                 // advisory, so a stale entry costs a candidate slot and never a wrong result.
-                self.memory_store.get_active_by_ids(&ids, scope).await?
+                self.memory_store
+                    .get_active_by_ids(&ids, scope, view)
+                    .await?
             }
             Ok(_) => Vec::new(),
             Err(e) => {
                 // Index unavailable → fall back to the capped scan so search still works, rather
-                // than losing the lexical arm entirely. The project filter is re-applied here so a
-                // degraded index cannot leak another project's memories into the results.
+                // than losing the lexical arm entirely. The ACL is part of the scan's SQL and the
+                // facets are re-applied below, so a degraded index cannot leak anything.
                 tracing::warn!(error = %e, "lexical index search failed — falling back to scan");
-                self.memory_store.list_active(scope, scan_cap).await?
+                self.memory_store
+                    .list_active_view(scope, scan_cap, view)
+                    .await?
             }
         };
-        // Applies to both branches: the fallback scan is unfiltered, and the FTS index is advisory
-        // so a stale entry could carry an out-of-date project.
-        let candidates: Vec<Memory> = match project {
-            Some(p) => candidates
-                .into_iter()
-                .filter(|m| m.project.as_deref() == Some(p))
-                .collect(),
-            None => candidates,
-        };
+        // Applies to both branches: the fallback scan carries no facet filter, and the FTS index is
+        // advisory so a stale entry could carry out-of-date facets or ACL.
+        let candidates: Vec<Memory> = candidates.into_iter().filter(|m| passes(m)).collect();
         // Keep the per-arm signals, not just the ordering: the fused score is rank-derived and
         // says nothing about how well anything actually matched.
-        let ranked = lexical_rank(query, &candidates);
+        let ranked = match self.lexical_index.profile() {
+            crate::memory::lexical_ml::LexicalProfile::Default => lexical_rank(query, &candidates),
+            crate::memory::lexical_ml::LexicalProfile::Multilingual => {
+                crate::memory::lexical_ml::lexical_rank_ml(query, &candidates, &self.lexical_ml)
+            }
+        };
         let mut lex_scores: std::collections::HashMap<uuid::Uuid, f32> =
             std::collections::HashMap::with_capacity(ranked.len());
         let mut lex_ids: Vec<uuid::Uuid> = Vec::with_capacity(ranked.len());
@@ -2351,15 +2803,10 @@ impl EcphoriaEngine {
                 // Fetch enough vector candidates to fill the fused pool (feeds the reranker) without
                 // the cost of scanning the whole scope — measured neutral on recall@5 beyond this.
                 if let Ok(hits) = self
-                    .memory_index_search(&vector, scope, pool.max(k * 4))
+                    .memory_index_search(&vector, scope, pool.max(k * 4), filter, view)
                     .await
                 {
                     for h in hits {
-                        // USearch has no metadata filtering, so the project predicate is applied
-                        // after the k-NN fetch. Over-fetching is already the norm here.
-                        if project.is_some() && h.memory.project.as_deref() != project {
-                            continue;
-                        }
                         vec_ids.push(h.memory.id);
                         if let Some(sim) = h.similarity {
                             vec_scores.insert(h.memory.id, sim);
@@ -2393,13 +2840,15 @@ impl EcphoriaEngine {
                     if !matches || !seen.insert(mid) {
                         continue;
                     }
-                    // Scope-safe: only surface a graph-linked memory if it is in this exact scope.
+                    // Scope-safe: only surface a graph-linked memory if it is in this exact scope,
+                    // and — like every other arm — only if the caller's view and filter allow it:
+                    // a neighbour is no more visible than the memory it came from.
                     let mem = match by_id.get(&mid) {
                         Some(m) => Some(m.clone()),
                         None => self.memory_store.get(mid).await.ok().flatten(),
                     };
                     if let Some(m) = mem {
-                        if m.state == MemoryState::Active && m.scope == *scope {
+                        if m.state == MemoryState::Active && m.scope == *scope && passes(&m) {
                             by_id.entry(mid).or_insert(m);
                             graph_ids.push(mid);
                         }
@@ -2426,10 +2875,9 @@ impl EcphoriaEngine {
 
         // Nothing matched lexically or by vector → fall back to importance/recency.
         if rankings.is_empty() {
-            let mems = self.memory_store.list_active(scope, k).await?;
+            let mems = self.recent_permitted(scope, k, filter, view).await?;
             return Ok((
                 mems.into_iter()
-                    .filter(|m| project.is_none() || m.project.as_deref() == project)
                     .map(|memory| MemoryHit {
                         memory,
                         score: 0.0,
@@ -2454,7 +2902,7 @@ impl EcphoriaEngine {
             let memory = match by_id.remove(&id) {
                 Some(m) => m,
                 None => match self.memory_store.get(id).await {
-                    Ok(Some(m)) => m,
+                    Ok(Some(m)) if passes(&m) => m,
                     _ => continue,
                 },
             };
@@ -2555,7 +3003,30 @@ impl EcphoriaEngine {
         scope: &MemoryScope,
         k: usize,
     ) -> Result<Vec<MemoryHit>> {
-        let mut hits = self.memory_search(query, scope, k).await?;
+        self.memory_search_shared_with_view(
+            query,
+            scope,
+            k,
+            &SearchFilter::default(),
+            &AclView::Bypass,
+        )
+        .await
+    }
+
+    /// [`Self::memory_search_shared`] for a caller with a view: both the caller's own memories and
+    /// every grantor's are filtered by the same [`AclView`] and [`SearchFilter`] — a grant widens
+    /// *whose* memories are searched, never *which rows of them* are visible.
+    pub async fn memory_search_shared_with_view(
+        &self,
+        query: &str,
+        scope: &MemoryScope,
+        k: usize,
+        filter: &SearchFilter,
+        view: &AclView,
+    ) -> Result<Vec<MemoryHit>> {
+        let mut hits = self
+            .memory_search_with_view(query, scope, k, filter, None, view)
+            .await?;
         if let Some(grantee) = scope.user_id.clone() {
             let tenant = if scope.tenant_id.is_empty() {
                 "default"
@@ -2573,7 +3044,10 @@ impl EcphoriaEngine {
                     agent_id: None,
                     session_id: None,
                 };
-                hits.extend(self.memory_search(query, &grantor_scope, k).await?);
+                hits.extend(
+                    self.memory_search_with_view(query, &grantor_scope, k, filter, None, view)
+                        .await?,
+                );
             }
             // Dedupe by memory id (keep the best score), then sort desc and take top-k.
             let mut best: std::collections::HashMap<uuid::Uuid, MemoryHit> =
@@ -2592,6 +3066,13 @@ impl EcphoriaEngine {
             hits.truncate(k);
         }
         Ok(hits)
+    }
+
+    /// What a caller holding `principals` may see in `tenant`: unrestricted rows plus every ACL
+    /// set that intersects the principals. No principals ⇒ unrestricted rows only. Retrieval
+    /// filters with this; the helper that decides *who may assert principals* lives in the gateway.
+    pub fn acl_view(&self, tenant: &str, principals: &[String]) -> crate::memory::acl::AclView {
+        self.memory_store.acl_view(tenant, principals)
     }
 
     /// Get a memory by id.
@@ -2619,6 +3100,48 @@ impl EcphoriaEngine {
         let limit = limit.min(self.config.query.max_rows);
         self.memory_store
             .list_paged(scope, limit, offset, filter)
+            .await
+    }
+
+    /// Get a memory by id as a caller with `view`: `None` when it does not exist, belongs to
+    /// another tenant (`tenant = Some`), **or the view does not permit it** — the three are
+    /// indistinguishable on purpose (a 404, never a 403 that confirms the id exists).
+    pub async fn memory_get_with_view(
+        &self,
+        id: uuid::Uuid,
+        tenant: Option<&str>,
+        view: &AclView,
+    ) -> Result<Option<Memory>> {
+        let found = match tenant {
+            Some(t) => self.memory_store.get_scoped(id, t).await?,
+            None => self.memory_store.get(id).await?,
+        };
+        Ok(found.filter(|m| view.permits_acl(m.acl.as_deref())))
+    }
+
+    /// [`Self::memory_all`] restricted to what `view` permits.
+    pub async fn memory_all_with_view(
+        &self,
+        scope: &MemoryScope,
+        limit: usize,
+        view: &AclView,
+    ) -> Result<Vec<Memory>> {
+        let limit = limit.min(self.config.query.max_rows);
+        self.memory_store.list_active_view(scope, limit, view).await
+    }
+
+    /// [`Self::memory_list`] restricted to what `view` permits (in SQL: pages stay full).
+    pub async fn memory_list_with_view(
+        &self,
+        scope: &MemoryScope,
+        limit: usize,
+        offset: usize,
+        filter: &crate::memory::cognition::MemoryFilter,
+        view: &AclView,
+    ) -> Result<Vec<Memory>> {
+        let limit = limit.min(self.config.query.max_rows);
+        self.memory_store
+            .list_paged_view(scope, limit, offset, filter, view)
             .await
     }
 
@@ -2682,6 +3205,18 @@ impl EcphoriaEngine {
         self.memory_store.history(scope, &subject).await
     }
 
+    /// [`Self::memory_history`] listing only the versions `view` permits.
+    pub async fn memory_history_with_view(
+        &self,
+        scope: &MemoryScope,
+        subject: &str,
+        view: &AclView,
+    ) -> Result<Vec<Memory>> {
+        let subject = crate::memory::cognition::normalize_subject(subject);
+        let all = self.memory_store.history(scope, &subject).await?;
+        Ok(MemoryStore::only_permitted(view, all))
+    }
+
     /// The memory that was valid for a `(scope, subject)` at instant `at` (bi-temporal). The subject
     /// is normalized to match the canonical key used at write time.
     pub async fn memory_as_of(
@@ -2694,6 +3229,21 @@ impl EcphoriaEngine {
         self.memory_store.as_of(scope, &subject, at).await
     }
 
+    /// [`Self::memory_as_of`] for a caller with a view: a version the view does not permit is
+    /// "no memory valid at that instant", not an error.
+    pub async fn memory_as_of_with_view(
+        &self,
+        scope: &MemoryScope,
+        subject: &str,
+        at: chrono::DateTime<chrono::Utc>,
+        view: &AclView,
+    ) -> Result<Option<Memory>> {
+        Ok(self
+            .memory_as_of(scope, subject, at)
+            .await?
+            .filter(|m| view.permits_acl(m.acl.as_deref())))
+    }
+
     /// The contradiction review queue for a scope: subjects that currently have **more than one**
     /// active memory (only possible under `cognition.contradiction_review`, where contradictions are
     /// not auto-superseded). Each group is the set of conflicting active memories for one subject,
@@ -2702,9 +3252,21 @@ impl EcphoriaEngine {
         &self,
         scope: &MemoryScope,
     ) -> Result<Vec<ContradictionGroup>> {
+        self.memory_contradictions_with_view(scope, &AclView::Bypass)
+            .await
+    }
+
+    /// [`Self::memory_contradictions`] listing only the memories `view` permits. A group left with
+    /// fewer than two permitted members is not shown: a caller must not learn that a restricted
+    /// memory contradicts one it can read.
+    pub async fn memory_contradictions_with_view(
+        &self,
+        scope: &MemoryScope,
+        view: &AclView,
+    ) -> Result<Vec<ContradictionGroup>> {
         let actives = self
             .memory_store
-            .list_active(scope, self.config.query.max_rows)
+            .list_active_view(scope, self.config.query.max_rows, view)
             .await?;
         let mut by_subject: std::collections::HashMap<String, Vec<Memory>> =
             std::collections::HashMap::new();
@@ -2899,6 +3461,8 @@ impl EcphoriaEngine {
             metadata: input.metadata,
             mem_type: input.mem_type.unwrap_or_else(|| "semantic".into()),
             project: input.project,
+            acl: input.acl,
+            facets: input.facets,
         };
         self.memory_store.upsert_raw(&memory, None).await?;
         self.publish_memory_change(&memory);
@@ -2908,8 +3472,21 @@ impl EcphoriaEngine {
 
     /// The review queue for a scope: proposals waiting for a decision, oldest first.
     pub async fn memory_pending(&self, scope: &MemoryScope, limit: usize) -> Result<Vec<Memory>> {
+        self.memory_pending_with_view(scope, limit, &AclView::Bypass)
+            .await
+    }
+
+    /// [`Self::memory_pending`] listing only the proposals `view` permits.
+    pub async fn memory_pending_with_view(
+        &self,
+        scope: &MemoryScope,
+        limit: usize,
+        view: &AclView,
+    ) -> Result<Vec<Memory>> {
         let limit = limit.min(self.config.query.max_rows);
-        self.memory_store.list_pending(scope, limit).await
+        self.memory_store
+            .list_pending_view(scope, limit, view)
+            .await
     }
 
     /// Accept a proposal: it goes through the **normal** cognition path, so it supersedes what it
@@ -2931,6 +3508,8 @@ impl EcphoriaEngine {
             mem_type: Some(proposal.mem_type.clone()),
             valid_from: Some(proposal.valid_from),
             project: proposal.project.clone(),
+            acl: proposal.acl.clone(),
+            facets: proposal.facets.clone(),
         };
         let added = self.memory_add(input).await?;
         self.retire_proposal(proposal, "accepted", Some(added.memory.id))
@@ -3005,11 +3584,19 @@ impl EcphoriaEngine {
         id: uuid::Uuid,
         tenant: Option<&str>,
     ) -> Result<Option<MemoryProvenance>> {
-        let memory = match tenant {
-            Some(t) => self.memory_store.get_scoped(id, t).await?,
-            None => self.memory_store.get(id).await?,
-        };
-        let Some(memory) = memory else {
+        self.memory_provenance_with_view(id, tenant, &AclView::Bypass)
+            .await
+    }
+
+    /// [`Self::memory_provenance`] for a caller with a view: `None` when the memory is not
+    /// permitted, and the supersession chain lists only the versions that are.
+    pub async fn memory_provenance_with_view(
+        &self,
+        id: uuid::Uuid,
+        tenant: Option<&str>,
+        view: &AclView,
+    ) -> Result<Option<MemoryProvenance>> {
+        let Some(memory) = self.memory_get_with_view(id, tenant, view).await? else {
             return Ok(None);
         };
 
@@ -3022,7 +3609,10 @@ impl EcphoriaEngine {
 
         // 2. Supersession chain: the full subject history when keyed, else just this row.
         let history = match &memory.subject {
-            Some(subject) => self.memory_store.history(&memory.scope, subject).await?,
+            Some(subject) => MemoryStore::only_permitted(
+                view,
+                self.memory_store.history(&memory.scope, subject).await?,
+            ),
             None => vec![memory.clone()],
         };
 
@@ -3141,6 +3731,15 @@ impl EcphoriaEngine {
         tenant: Option<&str>,
     ) -> Result<Vec<crate::memory::cognition::MemoryScopeCount>> {
         self.memory_store.scopes(tenant).await
+    }
+
+    /// [`Self::memory_scopes`] counting only what `view` permits.
+    pub async fn memory_scopes_with_view(
+        &self,
+        tenant: Option<&str>,
+        view: &AclView,
+    ) -> Result<Vec<crate::memory::cognition::MemoryScopeCount>> {
+        self.memory_store.scopes_view(tenant, view).await
     }
 
     /// Export all active memories for a tenant (for moving a tenant between shards on a reshard).
@@ -3336,7 +3935,8 @@ impl EcphoriaEngine {
     /// Re-embed active memories with the currently-configured provider — run this after switching
     /// embedding model or dimension so existing memories are searchable under the new vectors.
     ///
-    /// Fetches up to `limit` active memories (oldest-updated first, so repeated calls page forward),
+    /// Fetches up to `limit` active memories (in `(created_at, id)` order; walk further with
+    /// [`Self::memory_reembed_page`]'s cursor),
     /// recomputes each vector from the memory's content, and returns the refreshed [`MemoryRow`]s
     /// (state unchanged = Active, so applying re-persists the row and re-indexes its vector). Writes
     /// nothing — the gateway applies locally via [`Self::memory_apply_rows`] or, in cluster mode,
@@ -3344,10 +3944,23 @@ impl EcphoriaEngine {
     /// if no embedding provider is configured. A per-memory embedding failure skips that memory
     /// (leaving its old vector intact) rather than dropping it.
     pub async fn memory_reembed_plan(&self, limit: usize) -> Result<Vec<MemoryRow>> {
+        Ok(self.memory_reembed_page(None, limit).await?.rows)
+    }
+
+    /// One page of the re-embedding walk: at most `limit` active memories strictly after `after` in
+    /// `(created_at, id)` order. Start with `None`, pass back [`MemoryReembedPage::next`] until it is
+    /// `None`. The cursor moves past every memory read, embedded or not, so a memory the provider
+    /// keeps refusing cannot hold the walk in place.
+    pub async fn memory_reembed_page(
+        &self,
+        after: Option<&EventCursor>,
+        limit: usize,
+    ) -> Result<MemoryReembedPage> {
         if self.embedding.is_none() {
-            return Ok(Vec::new());
+            return Ok(MemoryReembedPage::default());
         }
-        let memories = self.memory_store.all_active(limit).await?;
+        let (memories, next) = self.memory_store.all_active_after(after, limit).await?;
+        let scanned = memories.len();
         let mut rows = Vec::with_capacity(memories.len());
         for memory in memories {
             match self.embed_document_text(&memory.content).await {
@@ -3362,7 +3975,11 @@ impl EcphoriaEngine {
                 }
             }
         }
-        Ok(rows)
+        Ok(MemoryReembedPage {
+            rows,
+            scanned,
+            next,
+        })
     }
 
     /// Re-embed active memories and apply the refreshed vectors locally (single-node convenience).
@@ -3405,9 +4022,15 @@ impl EcphoriaEngine {
         scope: &MemoryScope,
         keep: usize,
     ) -> Result<Option<(MemoryInput, Vec<uuid::Uuid>)>> {
+        // Consolidation writes an *unrestricted* summary, so it may only fold unrestricted rows:
+        // folding a restricted one would publish its content (and expire the original).
         let actives = self
             .memory_store
-            .list_active(scope, self.config.query.max_rows)
+            .list_active_view(
+                scope,
+                self.config.query.max_rows,
+                &AclView::unrestricted_only(),
+            )
             .await?;
         if actives.len() <= keep {
             return Ok(None);
@@ -3462,9 +4085,14 @@ impl EcphoriaEngine {
         scope: &MemoryScope,
         threshold: f32,
     ) -> Result<Vec<(MemoryInput, Vec<uuid::Uuid>)>> {
+        // Unrestricted rows only, for the same reason as `memory_consolidate_plan`.
         let actives = self
             .memory_store
-            .list_active(scope, self.config.query.max_rows)
+            .list_active_view(
+                scope,
+                self.config.query.max_rows,
+                &AclView::unrestricted_only(),
+            )
             .await?;
         // Pair each memory with its vector; memories without one can't be clustered.
         let mut with_vec: Vec<(Memory, Vec<f32>)> = Vec::new();
@@ -3481,7 +4109,15 @@ impl EcphoriaEngine {
             if grouped.contains(&m.id) {
                 continue;
             }
-            let hits = self.memory_index_search(v, scope, k).await?;
+            let hits = self
+                .memory_index_search(
+                    v,
+                    scope,
+                    k,
+                    &SearchFilter::default(),
+                    &AclView::unrestricted_only(),
+                )
+                .await?;
             let cluster: Vec<Memory> = hits
                 .into_iter()
                 .filter(|h| h.score >= threshold && !grouped.contains(&h.memory.id))
@@ -3579,9 +4215,24 @@ impl EcphoriaEngine {
         at: chrono::DateTime<chrono::Utc>,
         limit: usize,
     ) -> Result<Vec<crate::memory::cognition::Edge>> {
-        self.memory_store
-            .neighbors_as_of(tenant, entity, at, limit.min(self.config.query.max_rows))
+        self.memory_neighbors_as_of_with_view(tenant, entity, at, limit, &AclView::Bypass)
             .await
+    }
+
+    /// [`Self::memory_neighbors_as_of`] dropping edges whose source memory `view` does not permit.
+    pub async fn memory_neighbors_as_of_with_view(
+        &self,
+        tenant: &str,
+        entity: &str,
+        at: chrono::DateTime<chrono::Utc>,
+        limit: usize,
+        view: &AclView,
+    ) -> Result<Vec<crate::memory::cognition::Edge>> {
+        let edges = self
+            .memory_store
+            .neighbors_as_of(tenant, entity, at, limit.min(self.config.query.max_rows))
+            .await?;
+        self.memory_store.filter_edges(view, edges).await
     }
 
     /// Deterministic apply primitive: close active edges matching `(tenant, src, relation)` as of
@@ -3649,9 +4300,23 @@ impl EcphoriaEngine {
         entity: &str,
         limit: usize,
     ) -> Result<Vec<crate::memory::cognition::Edge>> {
-        self.memory_store
-            .neighbors(tenant, entity, limit.min(self.config.query.max_rows))
+        self.memory_neighbors_with_view(tenant, entity, limit, &AclView::Bypass)
             .await
+    }
+
+    /// [`Self::memory_neighbors`] dropping every edge whose source memory `view` does not permit.
+    pub async fn memory_neighbors_with_view(
+        &self,
+        tenant: &str,
+        entity: &str,
+        limit: usize,
+        view: &AclView,
+    ) -> Result<Vec<crate::memory::cognition::Edge>> {
+        let edges = self
+            .memory_store
+            .neighbors(tenant, entity, limit.min(self.config.query.max_rows))
+            .await?;
+        self.memory_store.filter_edges(view, edges).await
     }
 
     /// List **all** active knowledge-graph edges for a tenant (capped), ordered deterministically.
@@ -3661,9 +4326,22 @@ impl EcphoriaEngine {
         tenant: &str,
         limit: usize,
     ) -> Result<Vec<crate::memory::cognition::Edge>> {
-        self.memory_store
-            .list_edges(tenant, limit.min(self.config.query.max_rows))
+        self.memory_edges_with_view(tenant, limit, &AclView::Bypass)
             .await
+    }
+
+    /// [`Self::memory_edges`] dropping every edge whose source memory `view` does not permit.
+    pub async fn memory_edges_with_view(
+        &self,
+        tenant: &str,
+        limit: usize,
+        view: &AclView,
+    ) -> Result<Vec<crate::memory::cognition::Edge>> {
+        let edges = self
+            .memory_store
+            .list_edges(tenant, limit.min(self.config.query.max_rows))
+            .await?;
+        self.memory_store.filter_edges(view, edges).await
     }
 
     /// Edge triples `(src, dst, weight)` for graph analytics. With `as_of = None` this is the
@@ -3673,6 +4351,7 @@ impl EcphoriaEngine {
         &self,
         tenant: &str,
         as_of: Option<chrono::DateTime<chrono::Utc>>,
+        view: &AclView,
     ) -> Result<Vec<(String, String, f64)>> {
         let cap = self.config.query.max_rows;
         let edges = match as_of {
@@ -3688,6 +4367,9 @@ impl EcphoriaEngine {
                 })
                 .collect(),
         };
+        // Centrality, paths and communities are computed over what the caller may see: a hidden
+        // edge would otherwise still shape every score and connect two otherwise separate nodes.
+        let edges = self.memory_store.filter_edges(view, edges).await?;
         Ok(edges
             .into_iter()
             .map(|e| (e.src, e.dst, e.weight as f64))
@@ -3701,7 +4383,18 @@ impl EcphoriaEngine {
         tenant: &str,
         as_of: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<Vec<crate::memory::graph_analytics::NodeCentrality>> {
-        let triples = self.graph_triples(tenant, as_of).await?;
+        self.graph_centrality_with_view(tenant, as_of, &AclView::Bypass)
+            .await
+    }
+
+    /// [`Self::graph_centrality`] over the edges `view` permits.
+    pub async fn graph_centrality_with_view(
+        &self,
+        tenant: &str,
+        as_of: Option<chrono::DateTime<chrono::Utc>>,
+        view: &AclView,
+    ) -> Result<Vec<crate::memory::graph_analytics::NodeCentrality>> {
+        let triples = self.graph_triples(tenant, as_of, view).await?;
         Ok(crate::memory::graph_analytics::centrality(&triples))
     }
 
@@ -3713,7 +4406,20 @@ impl EcphoriaEngine {
         dst: &str,
         as_of: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<Option<Vec<String>>> {
-        let triples = self.graph_triples(tenant, as_of).await?;
+        self.graph_path_with_view(tenant, src, dst, as_of, &AclView::Bypass)
+            .await
+    }
+
+    /// [`Self::graph_path`] over the edges `view` permits.
+    pub async fn graph_path_with_view(
+        &self,
+        tenant: &str,
+        src: &str,
+        dst: &str,
+        as_of: Option<chrono::DateTime<chrono::Utc>>,
+        view: &AclView,
+    ) -> Result<Option<Vec<String>>> {
+        let triples = self.graph_triples(tenant, as_of, view).await?;
         Ok(crate::memory::graph_analytics::shortest_path(
             &triples, src, dst,
         ))
@@ -3725,7 +4431,18 @@ impl EcphoriaEngine {
         tenant: &str,
         as_of: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<Vec<Vec<String>>> {
-        let triples = self.graph_triples(tenant, as_of).await?;
+        self.graph_communities_with_view(tenant, as_of, &AclView::Bypass)
+            .await
+    }
+
+    /// [`Self::graph_communities`] over the edges `view` permits.
+    pub async fn graph_communities_with_view(
+        &self,
+        tenant: &str,
+        as_of: Option<chrono::DateTime<chrono::Utc>>,
+        view: &AclView,
+    ) -> Result<Vec<Vec<String>>> {
+        let triples = self.graph_triples(tenant, as_of, view).await?;
         Ok(crate::memory::graph_analytics::communities(&triples))
     }
 
@@ -3853,6 +4570,72 @@ impl EcphoriaEngine {
             .await
     }
 
+    /// Keep the attachments `view` permits: one linked to a memory is as restricted as that
+    /// memory; an unlinked one is unrestricted; one linked to a memory row that no longer exists
+    /// is hidden (its ACL cannot be known).
+    async fn visible_attachments(
+        &self,
+        view: &AclView,
+        metas: Vec<crate::memory::cognition::AttachmentMeta>,
+    ) -> Result<Vec<crate::memory::cognition::AttachmentMeta>> {
+        if view.is_bypass() {
+            return Ok(metas);
+        }
+        let ids: Vec<uuid::Uuid> = metas.iter().filter_map(|m| m.memory_id).collect();
+        let ok = self.memory_store.permitted_ids(&ids, view).await?;
+        Ok(metas
+            .into_iter()
+            .filter(|m| m.memory_id.is_none_or(|id| ok.contains(&id)))
+            .collect())
+    }
+
+    /// [`Self::attachment_get`] for a caller with a view (`None` = absent or not permitted).
+    pub async fn attachment_get_with_view(
+        &self,
+        tenant: &str,
+        id: uuid::Uuid,
+        view: &AclView,
+    ) -> Result<Option<(crate::memory::cognition::AttachmentMeta, bytes::Bytes)>> {
+        let Some(meta) = self.memory_store.attachment_get(tenant, id).await? else {
+            return Ok(None);
+        };
+        if self
+            .visible_attachments(view, vec![meta.clone()])
+            .await?
+            .is_empty()
+        {
+            return Ok(None);
+        }
+        match self.attachments.get(&meta.storage_key).await? {
+            Some(bytes) => Ok(Some((meta, bytes))),
+            None => Ok(None),
+        }
+    }
+
+    /// [`Self::attachment_list`] for a caller with a view.
+    pub async fn attachment_list_with_view(
+        &self,
+        tenant: &str,
+        memory_id: Option<uuid::Uuid>,
+        limit: usize,
+        view: &AclView,
+    ) -> Result<Vec<crate::memory::cognition::AttachmentMeta>> {
+        let metas = self.attachment_list(tenant, memory_id, limit).await?;
+        self.visible_attachments(view, metas).await
+    }
+
+    /// [`Self::attachment_search_image`] for a caller with a view.
+    pub async fn attachment_search_image_with_view(
+        &self,
+        tenant: &str,
+        query: &[u8],
+        k: usize,
+        view: &AclView,
+    ) -> Result<Vec<crate::memory::cognition::AttachmentMeta>> {
+        let metas = self.attachment_search_image(tenant, query, k).await?;
+        self.visible_attachments(view, metas).await
+    }
+
     /// Delete an attachment — its metadata and its blob. Returns whether it existed.
     pub async fn attachment_delete(&self, tenant: &str, id: uuid::Uuid) -> Result<bool> {
         match self.memory_store.attachment_delete(tenant, id).await? {
@@ -3873,6 +4656,20 @@ impl EcphoriaEngine {
         depth: usize,
         max_edges: usize,
     ) -> Result<Vec<crate::memory::cognition::Edge>> {
+        self.memory_subgraph_with_view(tenant, entity, depth, max_edges, &AclView::Bypass)
+            .await
+    }
+
+    /// [`Self::memory_subgraph`] that never expands through an edge `view` does not permit: the
+    /// traversal itself is filtered, so a hidden edge cannot lead to the entities behind it.
+    pub async fn memory_subgraph_with_view(
+        &self,
+        tenant: &str,
+        entity: &str,
+        depth: usize,
+        max_edges: usize,
+        view: &AclView,
+    ) -> Result<Vec<crate::memory::cognition::Edge>> {
         let cap = max_edges.min(self.config.query.max_rows).max(1);
         let mut seen_entities = std::collections::HashSet::new();
         let mut seen_edges = std::collections::HashSet::new();
@@ -3882,7 +4679,8 @@ impl EcphoriaEngine {
         for _ in 0..depth.max(1) {
             let mut next = Vec::new();
             for e in &frontier {
-                for edge in self.memory_store.neighbors(tenant, e, cap).await? {
+                let found = self.memory_store.neighbors(tenant, e, cap).await?;
+                for edge in self.memory_store.filter_edges(view, found).await? {
                     if seen_edges.insert(edge.id) {
                         for endpoint in [edge.src.clone(), edge.dst.clone()] {
                             if seen_entities.insert(endpoint.clone()) {
@@ -4394,14 +5192,9 @@ impl EcphoriaEngine {
         }
 
         // Rebuild the memory vector index from the restored memories (no provider call).
-        if let Ok(rows) = self.memory_store.load_active_with_embeddings().await {
-            for (mem, emb) in rows {
-                let key = crate::memory::cognition::scope_partition_key(&mem.scope);
-                let _ = self
-                    .memory_index
-                    .upsert(&key, &mem.to_semantic_entry(emb))
-                    .await;
-            }
+        // The restore replaced the whole table, so nothing the index held can be trusted.
+        if let Err(e) = self.rebuild_memory_index().await {
+            tracing::warn!(error = %e, "failed to rebuild the memory vector index after restore");
         }
 
         tracing::info!(path = %dir.display(), "restore complete");
@@ -4609,6 +5402,11 @@ impl EcphoriaEngine {
     /// so it can be called on a live `Arc<Engine>` (periodically and on SIGTERM); no-op for an
     /// in-memory index dir. (The memory-cognition vector index is rebuilt from DuckDB, so it's safe.)
     pub async fn persist(&self) -> Result<()> {
+        // The memory layer's vector index is rebuildable, but a verified saved copy turns a
+        // restart from "parse every embedding" into "load a file and patch the difference".
+        if let Err(e) = self.persist_memory_index().await {
+            tracing::warn!(error = %e, "failed to save the memory vector index");
+        }
         let index_dir = self.config.memory.semantic.index_dir.clone();
         if index_dir.is_empty() || index_dir == ":memory:" {
             return Ok(());
@@ -4789,10 +5587,50 @@ const _: fn() = || {
     assert_send_sync::<EcphoriaEngine>();
 };
 
+/// What a start finds where the event vector index is saved.
+pub(crate) enum SavedEventIndex {
+    /// Nothing was ever saved there: a first start, or a store that never held an event.
+    Absent,
+    Loaded(Box<SemanticStore>),
+    /// A saved index is there and cannot be read: worth an error line and a count.
+    Unreadable(crate::Error),
+}
+
+/// Read the event vector index saved under `dir`, telling "never saved" from "saved and broken".
+/// The saved index's commit record is its `metadata.json`: without it there is nothing to reload.
+pub(crate) fn read_saved_event_index(dir: &Path) -> SavedEventIndex {
+    if !dir.join("metadata.json").exists() {
+        return SavedEventIndex::Absent;
+    }
+    match SemanticStore::load(dir) {
+        Ok(store) => SavedEventIndex::Loaded(Box::new(store)),
+        Err(e) => SavedEventIndex::Unreadable(e),
+    }
+}
+
 /// The agent runtime — see [`agentic`]. Gated: `--no-default-features` builds a memory-only
 /// engine that cannot run an agent at all.
 #[cfg(feature = "agentic")]
 mod agentic;
 
+mod documents;
+pub use documents::*;
+mod vector_boot;
+pub use vector_boot::{ReconcileReport, VectorBoot};
+#[cfg(test)]
+mod vector_persist_tests;
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod acl_tests;
+
+#[cfg(test)]
+mod documents_tests;
+
+#[cfg(test)]
+mod lexical_tests;
+
+#[cfg(test)]
+mod embedding_tests;

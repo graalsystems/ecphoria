@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use crate::config::CoreConfig;
 use crate::engine::EcphoriaEngine;
+use crate::memory::acl::SearchFilter;
 use crate::memory::cognition::{Memory, MemoryAdd, MemoryHit, MemoryInput, MemoryScope};
 use crate::Result;
 
@@ -54,12 +55,7 @@ impl Ecphoria {
     /// Open a purely **in-memory** instance — nothing is persisted. Ideal for tests and ephemeral
     /// agents.
     pub async fn open_in_memory() -> Result<Self> {
-        let mut cfg = CoreConfig::default();
-        cfg.memory.episodic.db_path = ":memory:".into();
-        cfg.memory.state.db_path = ":memory:".into();
-        cfg.memory.cognition.db_path = ":memory:".into();
-        cfg.runtime.db_path = ":memory:".into();
-        Self::with_config(cfg).await
+        Self::with_config(CoreConfig::in_memory()).await
     }
 
     /// Open with a fully custom [`CoreConfig`] — e.g. to wire an embedding provider for vector
@@ -96,6 +92,35 @@ impl Ecphoria {
         self.engine
             .memory_search(query, &MemoryScope::user(user), k)
             .await
+    }
+
+    /// [`Self::recall`] as a caller holding `principals`: rows with an ACL are returned only when it
+    /// intersects them (none ⇒ unrestricted rows only). The facade itself is in-process and trusted,
+    /// so plain [`Self::recall`] sees every row; use this when acting on behalf of a person.
+    pub async fn recall_as(
+        &self,
+        user: &str,
+        query: &str,
+        k: usize,
+        principals: &[String],
+    ) -> Result<Vec<MemoryHit>> {
+        let scope = MemoryScope::user(user);
+        let view = self.engine.acl_view(&scope.tenant_id, principals);
+        self.engine
+            .memory_search_with_view(query, &scope, k, &SearchFilter::default(), None, &view)
+            .await
+    }
+
+    /// [`Self::all`] as a caller holding `principals` (see [`Self::recall_as`]).
+    pub async fn all_as(
+        &self,
+        user: &str,
+        limit: usize,
+        principals: &[String],
+    ) -> Result<Vec<Memory>> {
+        let scope = MemoryScope::user(user);
+        let view = self.engine.acl_view(&scope.tenant_id, principals);
+        self.engine.memory_all_with_view(&scope, limit, &view).await
     }
 
     /// All active memories for `user`, importance-ordered.

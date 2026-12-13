@@ -385,8 +385,21 @@ back. It is also worth knowing when you write your own client.
 
 `kb_eval` runs in CI (`.github/workflows/ci.yml`, job `retrieval`) against this repository's own
 documentation — offline, BM25-only, no dataset download — and fails the build when overall recall@5
-drops below `KB_MIN_RECALL5`. The floor is 85%, deliberately under the measured BM25-only baseline
-of 90.3%: an alarm for regressions, not a target to optimise against.
+drops below `KB_MIN_RECALL5`. It runs twice, because one number was answering two questions:
+
+| run | corpus | floor | measured (2026-12-12) | what moves it |
+|---|---|---|---|---|
+| ranking gate | the documentation at a pinned commit (61 documents, 627 sections) | 86 % | 87.5 % (63 of 72) | code only |
+| alarm | the documentation as it stands (61 documents, 670 sections) | 80 % | 83.3 % (60 of 72) | code, and every page added |
+
+The gate started as a single run on the living documentation, floor 85 % under a measured 90.3 %. The
+documentation grew and the number went 90.3 % → 86.1 % → 83.3 % while the ranking code, on an unchanged
+corpus, went up (86.1 % → 87.5 %): 43 new sections about the vector index and retrieval took the place
+of three borderline answers (ranks 5 → 6, 5 → out, 2 → 6). A floor on a moving corpus ends up refusing
+documentation, so the regression gate now runs where only code can move it, one question under its
+measured value, and the living documentation stays what it was meant to be: an alarm, not a target.
+When the alarm rings and the gate holds, the corpus grew; `KB_TRACE=1` prints the rank and the first
+five subjects of every question, to compare two runs.
 
 The unit tests pin specific properties (recall survives corpus growth, a document sweep stays within
 its document, identifiers outrank prose). None of them measured *overall* recall, so a ranking
@@ -401,3 +414,197 @@ back silently:
   candidate window, must stay rank 1.
 - `superseded_memories_never_resurface_from_the_index` — the advisory-index contract.
 - `exact_identifier_lookup_beats_prose_that_merely_shares_words` — the tokenizer fix, end to end.
+
+## Scale and ACLs (synthetic corpus)
+
+**Synthetic corpus and synthetic vectors: these numbers size the engine, not the relevance on a real corpus.**
+
+What was run: the document ingest path (`document_plan_batch` + `document_apply_rows`, the same code
+the Documents API uses) over a generated corpus, then a separate process per phase so RSS and cold-start
+times are honest. The corpus: 10 sections per document, a 40 000-word Zipf FR/EN vocabulary, 384-dimension
+vectors drawn from a 512-cluster Gaussian mixture (sigma 0.35), 200 containers, 2 000 distinct ACL sets
+drawn Zipf 0.9, 70 % of documents restricted. Readers hold 20 principals each. The embedding provider is a
+stub that returns the query's generated vector, so no model is involved and **no relevance is measured**:
+recall below is *approximate-vs-exact nearest neighbour inside the reader's visible set*, not answer quality.
+
+Machine: 4 vCPU Intel Xeon @ 2.10 GHz, 15 GB RAM, ext4 on a virtual disk, shared with other processes
+(one run's timings include that noise). Code: the tree of this change, on top of commit `902e325`; the rows marked *after the fix* were measured on commit `31ea0e0` (build: `cargo build --release -p ecphoria-core --example kb_scale`). Raw outputs of every run are in
+the scratchpad `bench/` directory of the session that produced them; the lines below are copied from them.
+
+**Tiers: 200k and 1M sections ran. 3M did not**: at the measured 6 MB data directory per 1 000 sections it
+needs about 18 GB of disk (12 GB were free), and ingest alone would have taken over an hour at the 713
+sections/s that 1M sustained. Nothing is extrapolated below; the memory column is the only thing one can
+scale by hand and it is labelled where it is.
+
+### Commands
+
+```bash
+K=target/release/examples/kb_scale
+$K --phase ingest --dir D --sections 200000 --label 200k-f32          # also: --scalar f16 | i8
+$K --phase ingest --dir D --sections 1000000 --label 1m-f32
+$K --phase search --dir D --sections N                                # defaults: 200 queries per reader, recall on
+$K --phase search --dir D --sections N --replay-margin-secs 0 --skip-recall --queries 20     # restart, steady state
+$K --phase search --dir D --sections N --drop-saved-index --skip-recall --queries 20         # restart without the saved index
+$K --phase search --dir D --sections N --profile multilingual --replay-margin-secs 0 --skip-recall
+```
+
+### Ingest, memory, disk
+
+| tier | scalar | sections/s | RSS after ingest | peak RSS | data dir | of which vectors / DuckDB / FTS5 |
+|---|---|---|---|---|---|---|
+| 200k | f32 | 1 093 | 979 MB | 1 666 MB | 1 264 MB | 326 / 628 / 310 MB |
+| 200k | f16 | 1 286 | 834 MB | 1 591 MB | 1 117 MB | 179 / 628 / 310 MB |
+| 200k | i8 | 1 432 | 763 MB | 1 502 MB | 1 044 MB | 106 / 628 / 310 MB |
+| 1M | f32 | 713 | 4 460 MB | 6 676 MB | 5 926 MB | 1 629 / 2 757 / 1 539 MB |
+
+Ingest slows with size (1 093 → 713 sections/s) because the HNSW add and the DuckDB insert both grow; of the 1M
+run 1 314 s were spent applying rows and 77 s planning them. The peak is about 1.5x the steady RSS (batch
+buffers). Before the batched existing-section lookup the same code ran at 179 sections/s at 20k.
+
+### Restart
+
+| tier | start | cold start | vector boot | lexical boot | RSS after start |
+|---|---|---|---|---|---|
+| 200k f32 | saved index, steady state (margin 0) | 2.5 s | loaded, 0 inserted | kept | 599 MB |
+| 200k f32 | saved index, right after a bulk load (120 s margin) | 75.1 s | loaded, 130 000 re-read | kept | 821 MB |
+| 200k f32 | **no saved index** | **122.7 s** | rebuilt, 200 000 | kept | 910 MB |
+| 200k f32 | profile changed to multilingual | 18.8 s | loaded | rebuilt, 200 000 rows | 644 MB |
+| 200k f16 / i8 | saved index, steady state | 2.5 s / 2.4 s | loaded | kept | 436 / 375 MB |
+| 1M f32 | saved index, steady state (margin 0) | 21.2 s | loaded, 0 inserted | kept | 2 744 MB |
+| 1M f32 | saved index, right after a bulk load (120 s margin) | 116.1 s | loaded, 77 500 re-read | kept | 2 964 MB |
+| 1M f32 | **no saved index** | **1 147.7 s** | rebuilt, 1 000 000 | kept | 4 394 MB |
+| 1M f32 | profile changed to multilingual | 133.4 s | loaded | rebuilt, 1 000 000 rows | 2 768 MB |
+
+Read the two "saved index" rows together. The margin (`memory.vector.replay_margin_secs`, default 120)
+re-reads every row written within that window of the save, because a row can be in DuckDB and not in the
+saved graph. A benchmark that bulk-loads at 700 to 1 000 rows/s and restarts at once puts 77 500 to 130 000
+rows inside the window; a store that is not being bulk-loaded at the moment of the save has almost none,
+which is the "steady state" row. The saved index is 49x faster than a rebuild at 200k and 54x at 1M (steady
+state against no saved index). At 1M the steady-state restart is still 21 s because the reconcile pages
+through every row to refresh ACL and facet attributes (they are deliberately not saved).
+
+### Search latency
+
+`document_search`, hybrid (lexical + vector arms, fused), k = 10, 200 queries per reader (100 for the 1M
+multilingual run), one query at a time. The visible share is what the reader's ACL leaves of the corpus:
+70 % restricted means an ACL alone cannot go below about 30 %, so the 5 % and 0.1 % readers also carry a
+container filter (a deviation from a pure-ACL reader; measured shares are printed by the harness and
+given below).
+
+| tier | profile | reader (measured visible) | p50 | p95 | p99 | lexical rows examined / search | ceiling hits |
+|---|---|---|---|---|---|---|---|
+| 200k | default | 49.2 % | 439.9 ms | 538.1 ms | 544.7 ms | 1 328 | 0 |
+| 200k | default | 4.95 % | 185.1 ms | 220.9 ms | 313.8 ms | 167 | 0 |
+| 200k | default | 0.20 % | 334.2 ms | 374.6 ms | 395.2 ms | 8 | 0 |
+| 200k | multilingual | 49.2 % | 565.1 ms | 607.1 ms | 618.3 ms | 1 617 | 0 |
+| 200k | multilingual | 4.95 % | 211.1 ms | 337.1 ms | 469.1 ms | 265 | 0 |
+| 200k | multilingual | 0.20 % | 359.2 ms | 411.8 ms | 480.3 ms | 14 | 0 |
+| 1M | default | 48.6 % | 1 808.7 ms | 1 910.3 ms | 1 942.9 ms | 1 989 | 0 |
+| 1M | default | 4.89 % | 1 095.7 ms | 1 832.4 ms | 1 893.1 ms | 805 | 0 |
+| 1M | default | 0.19 % | 940.1 ms | 1 031.7 ms | 1 063.8 ms | 31 | 0 |
+| 1M | multilingual | 48.6 % | 1 905.7 ms | 2 055.6 ms | 2 304.0 ms | 2 017 | 0 |
+| 1M | multilingual | 4.89 % | 1 557.8 ms | 2 027.0 ms | 2 083.0 ms | 1 278 | 0 |
+| 1M | multilingual | 0.19 % | 1 014.8 ms | 1 127.5 ms | 1 159.2 ms | 46 | 0 |
+
+**These rows were measured before a fix made in the same change**, and are kept because they are what
+found it. The time was not in either index: it was in re-reading the candidates from DuckDB. That query
+carried the caller's ACL (`AND (acl_set IS NULL OR acl_set IN (<the caller's sets>))`), and with it DuckDB
+stopped using the key for the lookup and evaluated the list on every row of the table. Measured on the 200k
+store with the DuckDB client: re-reading 6 candidates took 2.3 ms without the clause, 56 ms with 20 sets,
+137 ms with 300 and 307 ms with 1 000; a search makes that read two to four times. The clause is gone from
+that query (every row read is still checked against the ACL it carries, in the same function) and the
+wanted ids travel as one joined parameter (20 ms for 512 ids, against 44 ms as `IN (?, ?, …)`).
+
+After the fix, same corpus, same readers, same harness:
+
+| tier | profile | reader (measured visible) | p50 | p95 | p99 | vector arm p50 |
+|---|---|---|---|---|---|---|
+| 200k | default | 49.2 % | 125.1 ms | 158.2 ms | 168.5 ms | 7.7 ms |
+| 200k | default | 4.95 % | 78.8 ms | 112.9 ms | 118.7 ms | 11.6 ms |
+| 200k | default | 0.20 % | 236.2 ms | 277.2 ms | 299.4 ms | 99.4 ms |
+| 200k | multilingual | 49.2 % | 207.1 ms | 237.9 ms | 267.7 ms | |
+| 200k | multilingual | 4.95 % | 97.7 ms | 144.8 ms | 179.1 ms | |
+| 200k | multilingual | 0.20 % | 242.2 ms | 278.7 ms | 302.1 ms | |
+| 1M | default | 48.6 % | 308.6 ms | 378.4 ms | 476.4 ms | 10.2 ms |
+| 1M | default | 4.89 % | 269.0 ms | 344.0 ms | 365.8 ms | 11.6 ms |
+| 1M | default | 0.19 % | 413.9 ms | 555.3 ms | 594.5 ms | 112.9 ms |
+| 1M | multilingual | 48.6 % | 406.4 ms | 516.2 ms | 595.6 ms | |
+| 1M | multilingual | 4.89 % | 359.9 ms | 458.1 ms | 474.3 ms | |
+| 1M | multilingual | 0.19 % | 456.4 ms | 575.3 ms | 625.3 ms | |
+
+The 1M rows come from a new ingest of the same generated corpus on the fixed code (700 sections/s, the
+same data directory size), 200 queries per reader under the default profile and 100 under the multilingual
+one. Against the first table the reader who sees half the corpus goes from 1 809 ms to 309 ms at the
+median. Five times the corpus costs about 2.5 times the latency for that reader (125 ms to 309 ms); the
+stages were timed at 200k only, so where the 1M time goes is not broken down here. Cold starts of these
+two 1M runs: 111.7 s right after the bulk load (77 500 rows re-read under the 120 s margin, lexical index
+kept) and 123.2 s when the profile changed (vector index loaded, 1 000 000 rows re-indexed).
+
+What is left, by stage, at 200k for the reader who sees half the corpus (40 queries, medians): FTS5
+candidates 9 ms, candidate re-read 40 ms (1 357 rows), in-process rescoring 31 ms, vector arm with its own
+re-read 26 ms. The most selective reader is now the slowest (236 ms): its time is the **filtered graph
+walk**, which has to visit many nodes to find ten the reader may see. An exact scan of the reader's few
+visible vectors would be faster there and is not implemented. The lexical examined-rows counter and a
+ceiling-hit count of 0 say the FTS5 arm never gave up on a selective reader at either size. Leak check on
+the fixed code: 6 000 hits per profile at 200k, 6 000 (default) and 3 000 (multilingual) at 1M, 0 outside
+the reader's permissions, 0 empty answers.
+
+### Leak check
+
+For every reader and query the harness checks each returned hit against the reader's principals using the
+generator's own record of each document's ACL (not the engine's): 6 000 hits at 200k, 6 000 at 1M, **0
+outside the reader's permissions, 0 empty answers**. The check exits non-zero on a leak. It covers this
+corpus and these readers; it is not a proof (see `docs/security.md`).
+
+### Vector recall@10 (approximate vs exact inside the visible set) and scalar kind
+
+30 queries per reader, exact top-10 computed by brute force over the reader's visible vectors, 4 threads.
+
+| tier | scalar | 49 % reader | 5 % reader | 0.2 % reader | vector arm p50 (50 % reader), before the fix | RSS after start (steady) |
+|---|---|---|---|---|---|---|
+| 200k | f32 | 0.967 | 0.997 | 1.000 | 72.6 ms | 599 MB |
+| 200k | f16 | 0.963 | 0.993 | 1.000 | 74.0 ms | 436 MB |
+| 200k | i8 | 0.787 | 0.893 | 0.977 | 71.2 ms | 375 MB |
+| 1M | f32 | 0.953 | 0.997 | 0.993 | 327.2 ms | 2 744 MB |
+
+The vector arm's time in this table includes its candidate re-read and was measured before the fix described
+under *Search latency*; the recall figures do not depend on it. Re-measured after, f32: 0.967 / 0.997 /
+1.000 at 200k with a vector arm p50 of 7.7 ms, and 0.953 / 0.997 / 0.993 at 1M with 10.2 ms (112.9 ms for
+the most selective reader). `f16` and `i8` were not run again, and never at 1M.
+
+`f16` costs about half a point of recall and saves 27 % of RSS and 45 % of the saved vector file; `i8`
+loses 18 points of recall at the least selective reader on this data and is not recommended unless memory
+is the binding constraint and a re-rank follows. With 384 dimensions and synthetic clusters this says
+little about a real model's embedding geometry. The scalar kind is fixed when the index is built (changing
+it rebuilds at the next start), so each row above is its own ingest.
+
+### What this does and does not establish
+
+- The saved index works at the sizes tested: restart is 2.5 s (200k) and 21 s (1M) against 123 s and 1 148 s
+  without it, and the rows written, expired or re-permissioned after a save are reconciled (tests in
+  `engine/vector_persist_tests.rs`).
+- RSS is about 2.7 MB per 1 000 sections at f32 in steady state, 4.5 MB right after ingest, and the data
+  directory 6 MB per 1 000 sections. Scaling these to 3M by hand gives roughly 8 GB steady, 18 GB on disk,
+  *labelled as an extrapolation from two points*, not a measurement.
+- Not established: relevance on a real corpus or model; latency under concurrent load (queries here run
+  one at a time); behaviour across a real cluster restart; ingest rate through the HTTP API and Raft
+  (the harness drives the engine directly and Raft apply is row by row); `document_prune_plan`, which loads
+  every chunk of a project, was not exercised at scale.
+
+## How to run the measurement tools
+
+No figures here: these are the commands, so a run can be reproduced and its output pasted above.
+
+- **Concurrent readers** (`kb_scale`, search phase): `--threads N` runs each reader class's queries
+  from N concurrent workers against one engine and prints p50/p95/p99 and `qps`, labelled
+  `threads=N`. `--threads 1` (default) is the sequential run.
+- **Pause of a periodic vector-index save** (`kb_scale`, ingest phase):
+  `--save-during-ingest-every <docs>` starts a save of the memory vector index in the background
+  every `<docs>` ingested documents (never two at once) and prints `save_during_ingest` (saves,
+  duration min/median/max) and `ingest_batch_latency` (p50/p99/max of the batch time, split into
+  batches that overlapped a save and those that did not).
+- **HTTP write throughput**: `ops/bench/http_ingest.py` (see `ops/bench/README.md`), several
+  `--url` for a cluster, `ECPHORIA_BENCH_KEY` for the key.
+- **Another corpus, a real embedding model** (`kb_eval`): `KB_ROOT`, `KB_INCLUDE`, `KB_EXCLUDE`,
+  `KB_GOLD`, `KB_LEXICAL_PROFILE`, `KB_LANGUAGES` and the `ECPHORIA_EMBEDDING__*` variables; it prints
+  lexical / vector / hybrid per category. See the header of `crates/ecphoria-core/examples/kb_eval.rs`.

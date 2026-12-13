@@ -140,11 +140,32 @@ jobs:
       # The unit tests pin specific retrieval properties (recall survives corpus growth, a document
       # sweep stays within its document). Nothing measured *overall* recall, so a ranking regression
       # would have shipped silently. This runs the real eval against this repository's own
-      # documentation — offline, no embedding provider, no dataset download — and fails below a
-      # floor set under the measured BM25-only baseline of 90.3%: an alarm, not a target.
-      - run: cargo run --release -p ecphoria-core --example kb_eval
+      # documentation — offline, no embedding provider, no dataset download.
+      #
+      # Two runs, because one number was answering two questions. The living documentation moves
+      # with every page added: its recall@5 went 90.3% → 86.1% → 83.3% (2026-12-12) while the ranking
+      # code, measured on an unchanged corpus, went up (86.1% → 87.5%). A floor on a moving corpus
+      # ends up refusing documentation, not regressions.
+      #
+      # 1. The regression gate: the documentation as it stood at a pinned commit. Nothing but code
+      #    can move this number, so the floor sits one question (of 72) under the measured 87.5%.
+      #    Move the pin only together with a newly measured value.
+      - name: Ranking regression gate (pinned corpus)
         env:
-          KB_MIN_RECALL5: "85"
+          KB_PINNED_COMMIT: 7d5da8f712dd360d71d6f8c755b975f01f02ee5e
+          KB_ROOT: ${{ runner.temp }}/kb-pinned
+          KB_MIN_RECALL5: "86"
+        run: |
+          git fetch --depth 1 origin "$KB_PINNED_COMMIT"
+          mkdir -p "$KB_ROOT"
+          git archive FETCH_HEAD | tar -x -C "$KB_ROOT"
+          cargo run --release -p ecphoria-core --example kb_eval
+      # 2. The living documentation: an alarm, not a target, set under the value measured when it
+      #    was last moved (83.3%). When it rings, run both: if the pinned run holds, the corpus grew.
+      - name: Living documentation (alarm)
+        run: cargo run --release -p ecphoria-core --example kb_eval
+        env:
+          KB_MIN_RECALL5: "80"
 
   audit:
     name: Security audit (RUSTSEC advisories)

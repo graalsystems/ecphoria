@@ -217,7 +217,40 @@ spec:
                   fieldPath: metadata.name
             - name: ECPHORIA_CLUSTER__ENABLED
               value: {{ .Values.config.cluster.enabled | quote }}
+            # Lexical profile (see docs/deployment.md, "Multilingual search")
+            - name: ECPHORIA_MEMORY__LEXICAL__PROFILE
+              value: {{ .Values.config.memory.lexical.profile | quote }}
+            - name: ECPHORIA_MEMORY__LEXICAL__LANGUAGES
+              value: {{ join "," .Values.config.memory.lexical.languages | quote }}
+            {{- with .Values.config.memory.lexical.defaultLanguage }}
+            - name: ECPHORIA_MEMORY__LEXICAL__DEFAULT_LANGUAGE
+              value: {{ . | quote }}
+            {{- end }}
+            # Written explicitly under /data: a relative default would land on the read-only root.
+            - name: ECPHORIA_MEMORY__COGNITION__DB_PATH
+              value: {{ .Values.config.memory.cognition.dbPath | quote }}
+            - name: ECPHORIA_GATEWAY__REQUEST_TIMEOUT_SECS
+              value: {{ .Values.config.gateway.requestTimeoutSecs | quote }}
+            - name: ECPHORIA_GATEWAY__DOCUMENTS_TIMEOUT_SECS
+              value: {{ .Values.config.gateway.documentsTimeoutSecs | quote }}
+            {{- with $.Values.config.gateway.tls.existingSecret }}
+            # Gateway TLS: one cert + key mounted from the Secret; both or neither.
+            - name: ECPHORIA_GATEWAY__TLS__CERT_PATH
+              value: "/etc/ecphoria/tls/{{ $.Values.config.gateway.tls.certKey }}"
+            - name: ECPHORIA_GATEWAY__TLS__KEY_PATH
+              value: "/etc/ecphoria/tls/{{ $.Values.config.gateway.tls.keyKey }}"
+            {{- end }}
             # Embedding
+            - name: ECPHORIA_EMBEDDING__DIMENSION
+              value: {{ .Values.config.embedding.dimension | quote }}
+            {{- with .Values.config.embedding.queryPrefix }}
+            - name: ECPHORIA_EMBEDDING__QUERY_PREFIX
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.config.embedding.documentPrefix }}
+            - name: ECPHORIA_EMBEDDING__DOCUMENT_PREFIX
+              value: {{ . | quote }}
+            {{- end }}
             - name: ECPHORIA_EMBEDDING__PROVIDER
               value: {{ .Values.config.embedding.provider | quote }}
             - name: ECPHORIA_EMBEDDING__MODEL
@@ -297,7 +330,7 @@ spec:
               PEER_HTTP=""
               for i in $(seq 0 $(({{ .Values.replicaCount }} - 1))); do
                 PID=$((i + 1))
-                HURL="http://{{ include "ecphoria.fullname" . }}-${i}.{{ include "ecphoria.fullname" . }}-headless.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.httpPort }}"
+                HURL="{{ if $.Values.config.gateway.tls.existingSecret }}https{{ else }}http{{ end }}://{{ include "ecphoria.fullname" . }}-${i}.{{ include "ecphoria.fullname" . }}-headless.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.httpPort }}"
                 ENTRY="${PID}@${HURL}"
                 if [ -z "$PEER_HTTP" ]; then
                   PEER_HTTP="$ENTRY"
@@ -311,11 +344,19 @@ spec:
               exec ecphoria-server
           {{- with .Values.probes.liveness }}
           livenessProbe:
-            {{- toYaml . | nindent 12 }}
+            {{- $probe := deepCopy . }}
+            {{- if $.Values.config.gateway.tls.existingSecret }}
+            {{- $_ := set $probe.httpGet "scheme" "HTTPS" }}
+            {{- end }}
+            {{- toYaml $probe | nindent 12 }}
           {{- end }}
           {{- with .Values.probes.readiness }}
           readinessProbe:
-            {{- toYaml . | nindent 12 }}
+            {{- $probe := deepCopy . }}
+            {{- if $.Values.config.gateway.tls.existingSecret }}
+            {{- $_ := set $probe.httpGet "scheme" "HTTPS" }}
+            {{- end }}
+            {{- toYaml $probe | nindent 12 }}
           {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
@@ -327,10 +368,20 @@ spec:
             # bounded volume instead of the node's disk.
             - name: tmp
               mountPath: /tmp
+            {{- if $.Values.config.gateway.tls.existingSecret }}
+            - name: gateway-tls
+              mountPath: /etc/ecphoria/tls
+              readOnly: true
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir:
             sizeLimit: {{ .Values.tmpVolume.sizeLimit | default "1Gi" }}
+        {{- if $.Values.config.gateway.tls.existingSecret }}
+        - name: gateway-tls
+          secret:
+            secretName: {{ $.Values.config.gateway.tls.existingSecret | quote }}
+        {{- end }}
   {{- if .Values.persistence.enabled }}
   volumeClaimTemplates:
     - metadata:
