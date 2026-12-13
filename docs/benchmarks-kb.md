@@ -485,10 +485,16 @@ Machine: 4 vCPU Intel Xeon @ 2.10 GHz, 15 GB RAM, ext4 on a virtual disk, shared
 (one run's timings include that noise). Code: the tree of this change, on top of commit `902e325`; the rows marked *after the fix* were measured on commit `31ea0e0` (build: `cargo build --release -p ecphoria-core --example kb_scale`). Raw outputs of every run are in
 the scratchpad `bench/` directory of the session that produced them; the lines below are copied from them.
 
-**Tiers: 200k and 1M sections ran. 3M did not**: at the measured 6 MB data directory per 1 000 sections it
-needs about 18 GB of disk (12 GB were free), and ingest alone would have taken over an hour at the 713
-sections/s that 1M sustained. Nothing is extrapolated below; the memory column is the only thing one can
-scale by hand and it is labelled where it is.
+**Tiers: 200k and 1M sections ran. 3M was attempted once and did not finish.** The first campaign did not
+try it (12 GB of disk were free). The second did, in f16, under a guard that stops the process past 13 GB of
+resident memory on this 15 GB machine: the guard stopped it after 72 minutes, past 2.85M sections (95 % of
+the corpus), when the process went from about 10.0 GB to 13.3 GB. What that run did measure, on commit
+`c46ec53`: 1 314 sections/s at 150k, 747 at 1.35M, 590 at 2.55M, 569 at 2.85M; resident memory 5.0 GB at
+1.35M, 9.1 GB at 2.55M, 10.0 GB at 2.85M (about 3.5 MB per 1 000 sections while ingesting); on disk at the
+stop, 7.0 GB of DuckDB and 4.5 GB of FTS5, the vector file not yet written. No restart and no search were
+run at that size. So ingesting 3M sections in one process needs more than 13 GB of memory on this code,
+even in f16; what serving them needs was not measured. Nothing else is extrapolated below; the memory
+column is the only thing one can scale by hand and it is labelled where it is.
 
 ### Commands
 
@@ -751,7 +757,8 @@ four cores, a network adds latency), and anything about a cluster of 1M sections
   `engine/vector_persist_tests.rs`).
 - RSS is about 2.7 MB per 1 000 sections at f32 in steady state, 4.5 MB right after ingest, and the data
   directory 6 MB per 1 000 sections. Scaling these to 3M by hand gives roughly 8 GB steady, 18 GB on disk,
-  *labelled as an extrapolation from two points*, not a measurement.
+  *labelled as an extrapolation from two points*, not a measurement. The one attempt at 3M (f16) was
+  stopped at 13 GB of resident memory during ingest, at 95 % of the corpus: see the tiers paragraph above.
 - Concurrency and the HTTP write path were measured in the second campaign above (four concurrent readers;
   one node and three nodes on one machine, without an embedding model).
 - Not established: relevance at this scale (the real-model evaluation above is 1 097 sections); more
