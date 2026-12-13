@@ -39,6 +39,21 @@ pub struct CoreConfig {
     pub backup: BackupConfig,
 }
 
+impl CoreConfig {
+    /// The defaults with the four stores in memory (episodic, state, cognition, run ledger):
+    /// nothing is opened on disk and nothing survives the process. What an embedded, throw-away
+    /// engine wants, and what a test wants: the defaults point at `./data/…`, a place every engine
+    /// started from the same directory shares, and a store that cannot be opened stops the start.
+    pub fn in_memory() -> Self {
+        let mut config = Self::default();
+        config.memory.episodic.db_path = ":memory:".into();
+        config.memory.state.db_path = ":memory:".into();
+        config.memory.cognition.db_path = ":memory:".into();
+        config.runtime.db_path = ":memory:".into();
+        config
+    }
+}
+
 impl std::fmt::Debug for CoreConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CoreConfig")
@@ -760,6 +775,19 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn in_memory_leaves_no_store_on_disk() {
+        let c = CoreConfig::in_memory();
+        for path in [
+            &c.memory.episodic.db_path,
+            &c.memory.state.db_path,
+            &c.memory.cognition.db_path,
+            &c.runtime.db_path,
+        ] {
+            assert_eq!(path, ":memory:");
+        }
+    }
 
     #[test]
     fn default_config() {

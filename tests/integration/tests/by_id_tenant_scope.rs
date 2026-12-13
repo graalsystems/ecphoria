@@ -17,7 +17,7 @@ const ADMIN: &str = "admin-key";
 const BOUND: &str = "bound-key";
 
 async fn app() -> axum::Router {
-    let mut config = CoreConfig::default();
+    let mut config = CoreConfig::in_memory();
     config.memory.episodic.db_path = ":memory:".into();
     config.memory.state.db_path = ":memory:".into();
     config.memory.cognition.db_path = ":memory:".into();

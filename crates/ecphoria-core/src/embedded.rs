@@ -55,12 +55,7 @@ impl Ecphoria {
     /// Open a purely **in-memory** instance — nothing is persisted. Ideal for tests and ephemeral
     /// agents.
     pub async fn open_in_memory() -> Result<Self> {
-        let mut cfg = CoreConfig::default();
-        cfg.memory.episodic.db_path = ":memory:".into();
-        cfg.memory.state.db_path = ":memory:".into();
-        cfg.memory.cognition.db_path = ":memory:".into();
-        cfg.runtime.db_path = ":memory:".into();
-        Self::with_config(cfg).await
+        Self::with_config(CoreConfig::in_memory()).await
     }
 
     /// Open with a fully custom [`CoreConfig`] — e.g. to wire an embedding provider for vector

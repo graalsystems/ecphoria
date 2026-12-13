@@ -8,7 +8,7 @@ use ecphoria_core::{CoreConfig, EcphoriaEngine};
 use tower::ServiceExt;
 
 async fn engine_router() -> axum::Router {
-    let mut config = CoreConfig::default();
+    let mut config = CoreConfig::in_memory();
     // All stores in-memory so tests are isolated and don't persist state (e.g. the sessions
     // table) into a shared ./data file across runs.
     config.memory.episodic.db_path = ":memory:".into();
@@ -570,7 +570,7 @@ async fn mcp_tools_list_has_all_tools() {
 
 /// Fully in-memory router so cognition tests are isolated from `./data`.
 async fn memory_router() -> axum::Router {
-    let mut config = CoreConfig::default();
+    let mut config = CoreConfig::in_memory();
     config.memory.episodic.db_path = ":memory:".into();
     config.memory.state.db_path = ":memory:".into();
     config.memory.cognition.db_path = ":memory:".into();
@@ -1080,7 +1080,7 @@ async fn memory_batch_rejects_empty_and_blank_content() {
 /// the question a knowledge base exists to answer, and it goes through the memory API.
 #[tokio::test]
 async fn webhook_outcomes_are_promoted_to_searchable_memories() {
-    let mut config = CoreConfig::default();
+    let mut config = CoreConfig::in_memory();
     config.memory.episodic.db_path = ":memory:".into();
     config.memory.state.db_path = ":memory:".into();
     config.memory.cognition.db_path = ":memory:".into();
@@ -1242,7 +1242,7 @@ async fn memory_history_by_subject_lists_every_version() {
 #[tokio::test]
 async fn protocol_flags_gate_their_endpoints() {
     async fn router_with(mcp: bool, proxy: bool) -> axum::Router {
-        let mut config = CoreConfig::default();
+        let mut config = CoreConfig::in_memory();
         config.memory.episodic.db_path = ":memory:".into();
         config.memory.state.db_path = ":memory:".into();
         config.memory.cognition.db_path = ":memory:".into();

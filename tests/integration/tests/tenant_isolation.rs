@@ -33,7 +33,7 @@ fn jwt(tenant: &str) -> String {
 
 /// Build an auth-enabled router over fully in-memory stores.
 async fn authed_router() -> axum::Router {
-    let mut config = CoreConfig::default();
+    let mut config = CoreConfig::in_memory();
     config.memory.episodic.db_path = ":memory:".into();
     config.memory.state.db_path = ":memory:".into();
     config.memory.cognition.db_path = ":memory:".into();
@@ -293,7 +293,7 @@ async fn webhook_is_tenant_scoped() {
 
 /// Same router, but keeping a handle on the audit log so a test can read it back.
 async fn authed_router_with_audit() -> (axum::Router, ecphoria_gateway::auth::audit::AuditLog) {
-    let mut config = CoreConfig::default();
+    let mut config = CoreConfig::in_memory();
     config.memory.episodic.db_path = ":memory:".into();
     config.memory.state.db_path = ":memory:".into();
     config.memory.cognition.db_path = ":memory:".into();

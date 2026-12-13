@@ -858,7 +858,7 @@ async fn reopening_rebuilds_both_indexes_with_acls_and_facets() {
     let tmp = tempfile::TempDir::new().unwrap();
     let p = |f: &str| tmp.path().join(f).to_string_lossy().to_string();
     let cfg = || {
-        let mut c = CoreConfig::default();
+        let mut c = CoreConfig::in_memory();
         c.memory.episodic.db_path = p("episodic.duckdb");
         c.memory.state.db_path = p("state.db");
         c.memory.cognition.db_path = p("mem.duckdb");

@@ -822,7 +822,7 @@ mod tests {
     }
 
     async fn svc() -> EcphoriaGrpcService {
-        let mut config = ecphoria_core::CoreConfig::default();
+        let mut config = ecphoria_core::CoreConfig::in_memory();
         config.memory.episodic.db_path = ":memory:".into();
         config.memory.state.db_path = ":memory:".into();
         config.memory.cognition.db_path = ":memory:".into();
@@ -876,7 +876,7 @@ mod tests {
     }
 
     async fn svc_sharded(my_shard: usize) -> EcphoriaGrpcService {
-        let mut config = ecphoria_core::CoreConfig::default();
+        let mut config = ecphoria_core::CoreConfig::in_memory();
         config.memory.episodic.db_path = ":memory:".into();
         config.memory.state.db_path = ":memory:".into();
         config.memory.cognition.db_path = ":memory:".into();

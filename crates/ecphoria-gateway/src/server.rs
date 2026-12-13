@@ -668,7 +668,7 @@ mod tests {
     #[tokio::test]
     async fn gateway_lifecycle() {
         let engine = Arc::new(
-            EcphoriaEngine::new(ecphoria_core::CoreConfig::default())
+            EcphoriaEngine::new(ecphoria_core::CoreConfig::in_memory())
                 .await
                 .unwrap(),
         );
@@ -693,7 +693,7 @@ mod tests {
     #[tokio::test]
     async fn unauthenticated_public_bind_refuses_to_start() {
         let engine = Arc::new(
-            EcphoriaEngine::new(ecphoria_core::CoreConfig::default())
+            EcphoriaEngine::new(ecphoria_core::CoreConfig::in_memory())
                 .await
                 .unwrap(),
         );
@@ -717,7 +717,7 @@ mod tests {
     #[tokio::test]
     async fn allow_insecure_overrides_the_public_bind_guard() {
         let engine = Arc::new(
-            EcphoriaEngine::new(ecphoria_core::CoreConfig::default())
+            EcphoriaEngine::new(ecphoria_core::CoreConfig::in_memory())
                 .await
                 .unwrap(),
         );
@@ -763,7 +763,7 @@ mod tests {
     #[tokio::test]
     async fn auth_enabled_without_credentials_fails_closed() {
         let engine = Arc::new(
-            EcphoriaEngine::new(ecphoria_core::CoreConfig::default())
+            EcphoriaEngine::new(ecphoria_core::CoreConfig::in_memory())
                 .await
                 .unwrap(),
         );
@@ -785,7 +785,7 @@ mod tests {
     #[tokio::test]
     async fn api_key_with_unknown_role_refuses_to_start() {
         let engine = Arc::new(
-            EcphoriaEngine::new(ecphoria_core::CoreConfig::default())
+            EcphoriaEngine::new(ecphoria_core::CoreConfig::in_memory())
                 .await
                 .unwrap(),
         );
@@ -815,7 +815,7 @@ mod tests {
     #[tokio::test]
     async fn weak_jwt_secret_is_rejected() {
         let engine = Arc::new(
-            EcphoriaEngine::new(ecphoria_core::CoreConfig::default())
+            EcphoriaEngine::new(ecphoria_core::CoreConfig::in_memory())
                 .await
                 .unwrap(),
         );

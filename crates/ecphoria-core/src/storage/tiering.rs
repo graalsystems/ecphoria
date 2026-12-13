@@ -151,7 +151,7 @@ mod tests {
     async fn shutdown_stops_loop() {
         let (mgr, handle) = TieringManager::new(1);
         let engine = Arc::new(
-            crate::EcphoriaEngine::new(crate::CoreConfig::default())
+            crate::EcphoriaEngine::new(crate::CoreConfig::in_memory())
                 .await
                 .unwrap(),
         );

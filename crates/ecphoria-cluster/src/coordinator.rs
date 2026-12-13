@@ -559,7 +559,7 @@ mod tests {
     #[tokio::test]
     async fn start_single_node_raft() {
         let engine = Arc::new(
-            EcphoriaEngine::new(ecphoria_core::CoreConfig::default())
+            EcphoriaEngine::new(ecphoria_core::CoreConfig::in_memory())
                 .await
                 .unwrap(),
         );
@@ -583,7 +583,7 @@ mod tests {
     /// node's engine. This validates that the deterministic apply composes with Raft.
     #[tokio::test]
     async fn client_write_round_trips_through_consensus() {
-        let mut core_cfg = ecphoria_core::CoreConfig::default();
+        let mut core_cfg = ecphoria_core::CoreConfig::in_memory();
         core_cfg.memory.episodic.db_path = ":memory:".into();
         core_cfg.memory.state.db_path = ":memory:".into();
         core_cfg.memory.cognition.db_path = ":memory:".into();

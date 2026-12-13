@@ -750,7 +750,7 @@ mod publish_tests {
     use tower::ServiceExt;
 
     async fn seed_engine() -> Arc<EcphoriaEngine> {
-        let mut c = ecphoria_core::CoreConfig::default();
+        let mut c = ecphoria_core::CoreConfig::in_memory();
         c.memory.episodic.db_path = ":memory:".into();
         c.memory.state.db_path = ":memory:".into();
         c.memory.cognition.db_path = ":memory:".into();
@@ -839,7 +839,7 @@ mod reindex_tests {
     use tower::ServiceExt;
 
     async fn engine_with_events(n: usize) -> Arc<EcphoriaEngine> {
-        let mut c = ecphoria_core::CoreConfig::default();
+        let mut c = ecphoria_core::CoreConfig::in_memory();
         c.memory.episodic.db_path = ":memory:".into();
         c.memory.state.db_path = ":memory:".into();
         c.memory.cognition.db_path = ":memory:".into();

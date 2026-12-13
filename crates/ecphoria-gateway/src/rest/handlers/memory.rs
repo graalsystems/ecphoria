@@ -1734,7 +1734,7 @@ mod tests {
 
     async fn grant_as(role: Option<Role>) -> StatusCode {
         let engine = Arc::new(
-            EcphoriaEngine::new(ecphoria_core::CoreConfig::default())
+            EcphoriaEngine::new(ecphoria_core::CoreConfig::in_memory())
                 .await
                 .unwrap(),
         );

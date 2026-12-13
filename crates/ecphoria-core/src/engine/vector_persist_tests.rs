@@ -41,7 +41,7 @@ fn embed_words(text: &str) -> Vec<f32> {
 
 fn cfg(dir: &std::path::Path) -> CoreConfig {
     let p = |f: &str| dir.join(f).to_string_lossy().to_string();
-    let mut c = CoreConfig::default();
+    let mut c = CoreConfig::in_memory();
     c.memory.episodic.db_path = p("episodic.duckdb");
     c.memory.state.db_path = p("state.db");
     c.memory.cognition.db_path = p("mem.duckdb");

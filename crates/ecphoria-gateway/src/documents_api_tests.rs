@@ -33,7 +33,7 @@ async fn fx() -> Fx {
 }
 
 async fn fx_with(tweak: impl FnOnce(&mut ecphoria_core::CoreConfig)) -> Fx {
-    let mut c = ecphoria_core::CoreConfig::default();
+    let mut c = ecphoria_core::CoreConfig::in_memory();
     tweak(&mut c);
     c.memory.episodic.db_path = ":memory:".into();
     c.memory.state.db_path = ":memory:".into();

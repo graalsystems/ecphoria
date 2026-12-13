@@ -98,7 +98,7 @@ async fn semantic_index_persists_across_reopen() {
     let p = |f: &str| tmp.path().join(f).to_string_lossy().to_string();
     // Fully file-backed: the index reload is (correctly) gated on episodic being file-backed too.
     let cfg = || {
-        let mut c = CoreConfig::default();
+        let mut c = CoreConfig::in_memory();
         c.memory.episodic.db_path = p("episodic.duckdb");
         c.memory.state.db_path = p("state.db");
         c.memory.cognition.db_path = p("mem.duckdb");
@@ -155,7 +155,7 @@ impl EmbeddingProvider for ConstEmbedding {
 
 /// Fully in-memory config so cognition tests don't touch `./data`.
 pub(crate) fn inmem_config() -> CoreConfig {
-    let mut c = CoreConfig::default();
+    let mut c = CoreConfig::in_memory();
     c.memory.episodic.db_path = ":memory:".into();
     c.memory.state.db_path = ":memory:".into();
     c.memory.cognition.db_path = ":memory:".into();
@@ -1966,7 +1966,7 @@ async fn event_vector_index_reloads_on_startup() {
         store.save(&idx_dir).unwrap();
     }
     // A file-backed engine pointed at that index_dir must RELOAD it (not start empty).
-    let mut c = CoreConfig::default();
+    let mut c = CoreConfig::in_memory();
     c.embedding.dimension = 4;
     c.memory.episodic.db_path = dir.path().join("ep.duckdb").to_string_lossy().into_owned();
     c.memory.state.db_path = dir.path().join("st.db").to_string_lossy().into_owned();
@@ -2026,7 +2026,7 @@ async fn a_first_start_finds_no_saved_event_index_and_a_broken_one_is_told_apart
     ));
 
     // And a file-backed engine on a fresh directory starts with an empty index.
-    let mut c = CoreConfig::default();
+    let mut c = CoreConfig::in_memory();
     c.embedding.dimension = 4;
     c.memory.episodic.db_path = dir.path().join("ep.duckdb").to_string_lossy().into_owned();
     c.memory.state.db_path = dir.path().join("st.db").to_string_lossy().into_owned();
@@ -2434,7 +2434,7 @@ async fn lexical_index_survives_reopen_and_rebuilds_when_deleted() {
     let tmp = tempfile::TempDir::new().unwrap();
     let p = |f: &str| tmp.path().join(f).to_string_lossy().to_string();
     let cfg = || {
-        let mut c = CoreConfig::default();
+        let mut c = CoreConfig::in_memory();
         c.memory.episodic.db_path = p("episodic.duckdb");
         c.memory.state.db_path = p("state.db");
         c.memory.cognition.db_path = p("mem.duckdb");
