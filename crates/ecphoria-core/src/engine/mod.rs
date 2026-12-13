@@ -2378,7 +2378,28 @@ impl EcphoriaEngine {
     /// Apply a materialized memory change-set: persist each row and maintain the vector index
     /// (active rows are (re)indexed when they carry an embedding; superseded/expired rows are
     /// removed from the index). Deterministic — used by both [`Self::memory_add`] and Raft apply.
+    ///
+    /// A change-set of several rows with distinct ids goes through the batched write (one DuckDB
+    /// transaction, one lexical transaction): a replicated document batch is hundreds of rows per
+    /// Raft entry, and row-at-a-time inserts held the Raft apply for seconds per entry, long
+    /// enough to miss heartbeats and lose the leadership under load. A change-set that names an
+    /// id twice keeps the row-at-a-time path, where the later row wins.
     pub async fn memory_apply_rows(&self, rows: Vec<MemoryRow>) -> Result<u64> {
+        if rows.len() > 1 && distinct_ids(&rows) {
+            let graph: Vec<Memory> = if self.config.memory.cognition.auto_graph {
+                rows.iter()
+                    .filter(|r| r.memory.state == MemoryState::Active)
+                    .map(|r| r.memory.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let n = self.memory_apply_rows_batch(rows).await?;
+            for mem in &graph {
+                self.auto_graph_edges(mem).await;
+            }
+            return Ok(n);
+        }
         let rows = self.preserve_embeddings(rows).await?;
         let n = rows.len() as u64;
         for row in &rows {
@@ -2424,34 +2445,37 @@ impl EcphoriaEngine {
 
             self.publish_memory_change(&row.memory);
 
-            // Auto-populate graph edges from the memory's content: deterministic triple extraction
-            // + uuidv5 edge ids derived from the memory id, so every replica produces the identical
-            // graph during apply (no payload change needed); idempotent via add_edge ON CONFLICT.
             if self.config.memory.cognition.auto_graph && row.memory.state == MemoryState::Active {
-                let mem = &row.memory;
-                let tenant = if mem.scope.tenant_id.is_empty() {
-                    "default"
-                } else {
-                    mem.scope.tenant_id.as_str()
-                };
-                for (s, r, o) in crate::memory::cognition::extract_triples(&mem.content) {
-                    let id = uuid::Uuid::new_v5(&mem.id, format!("{s}|{r}|{o}").as_bytes());
-                    let edge = crate::memory::cognition::Edge {
-                        id,
-                        src: s,
-                        relation: r,
-                        dst: o,
-                        weight: 1.0,
-                        source_memory_id: Some(mem.id),
-                        valid_from: Some(mem.valid_from),
-                        ..Default::default()
-                    };
-                    let _ = self.memory_store.add_edge(tenant, &edge).await;
-                }
+                self.auto_graph_edges(&row.memory).await;
             }
         }
         self.note_vector_replacements();
         Ok(n)
+    }
+
+    /// Auto-populate graph edges from a memory's content: deterministic triple extraction and
+    /// uuidv5 edge ids derived from the memory id, so every replica produces the identical graph
+    /// during apply (no payload change needed); idempotent via add_edge ON CONFLICT.
+    async fn auto_graph_edges(&self, mem: &Memory) {
+        let tenant = if mem.scope.tenant_id.is_empty() {
+            "default"
+        } else {
+            mem.scope.tenant_id.as_str()
+        };
+        for (s, r, o) in crate::memory::cognition::extract_triples(&mem.content) {
+            let id = uuid::Uuid::new_v5(&mem.id, format!("{s}|{r}|{o}").as_bytes());
+            let edge = crate::memory::cognition::Edge {
+                id,
+                src: s,
+                relation: r,
+                dst: o,
+                weight: 1.0,
+                source_memory_id: Some(mem.id),
+                valid_from: Some(mem.valid_from),
+                ..Default::default()
+            };
+            let _ = self.memory_store.add_edge(tenant, &edge).await;
+        }
     }
 
     /// Scoped semantic search over the memory vector index.
@@ -5527,6 +5551,12 @@ fn collect_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) -> Re
 /// Separator that namespaces an `agent_id` by tenant for state isolation. A control char
 /// (unit separator) that is extremely unlikely to occur in a real agent id.
 pub(crate) const TENANT_AGENT_SEP: char = '\u{1f}';
+
+/// Whether no memory id appears twice in `rows`.
+fn distinct_ids(rows: &[MemoryRow]) -> bool {
+    let mut seen = std::collections::HashSet::with_capacity(rows.len());
+    rows.iter().all(|r| seen.insert(r.memory.id))
+}
 
 /// Namespace an agent id by tenant so agent state is isolated per tenant.
 pub(crate) fn scoped_agent(tenant: &str, agent_id: &str) -> String {

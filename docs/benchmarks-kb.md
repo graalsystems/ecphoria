@@ -381,6 +381,60 @@ That is why the log keys "the corpus had no answer" on `matched` rather than on 
 why the honest advice to an agent is to read the returned content rather than trust that rows came
 back. It is also worth knowing when you write your own client.
 
+## A real embedding model, on a French corpus
+
+Everything above ran lexical-only or against this repository's English documentation. This run answers
+one narrower question: **what does the vector arm add when the corpus is French and the questions do
+not reuse its words**, with a real multilingual model instead of a stub.
+
+- Corpus: the technical documentation of a private project, in French (architecture decision records
+  and user guides): 107 documents, chunked into 1 097 sections. It is not published; the run is
+  reproducible on any corpus with the variables under *How to run the measurement tools*.
+- Questions: 42, hand-written against that corpus, in three categories. *fr-paraphrase* (16): a French
+  question that avoids the rare words of its answer. *en-cross-lingual* (16): an English question
+  whose answer is a French document. *fr-identifier* (10): a French question that carries an exact
+  identifier (a setting, a file name).
+- Model: `intfloat/multilingual-e5-small` (384 dimensions), served on CPU behind a local
+  OpenAI-compatible `/v1/embeddings` endpoint; the engine adds the `query: ` / `passage: ` prefixes.
+  Lexical profile `multilingual`, languages `fr,en`. No reranker.
+- A hit is correct when the returned **document** is the expected one (path prefix), at k = 10.
+  Code: commit `c46ec53`, `kb_eval` built in release mode.
+
+| arm | category | n | recall@1 | recall@5 | MRR |
+|---|---|---|---|---|---|
+| lexical | fr-paraphrase | 16 | 56.2 % | 81.2 % | 0.684 |
+| lexical | en-cross-lingual | 16 | 62.5 % | 68.8 % | 0.661 |
+| lexical | fr-identifier | 10 | 90.0 % | 100.0 % | 0.950 |
+| lexical | **overall** | 42 | 66.7 % | 81.0 % | 0.739 |
+| vector | fr-paraphrase | 16 | 93.8 % | 93.8 % | 0.946 |
+| vector | en-cross-lingual | 16 | 100.0 % | 100.0 % | 1.000 |
+| vector | fr-identifier | 10 | 90.0 % | 100.0 % | 0.925 |
+| vector | **overall** | 42 | 95.2 % | 97.6 % | 0.962 |
+| hybrid | fr-paraphrase | 16 | 93.8 % | 100.0 % | 0.969 |
+| hybrid | en-cross-lingual | 16 | 81.2 % | 100.0 % | 0.877 |
+| hybrid | fr-identifier | 10 | 90.0 % | 100.0 % | 0.950 |
+| hybrid | **overall** | 42 | 88.1 % | 100.0 % | 0.929 |
+
+`lexical` is the engine with no embedding provider, `vector` the k-NN arm alone, `hybrid` the normal
+`memory_search` (RRF of the two); see the header of `kb_eval.rs` for how each is obtained.
+
+What it says:
+
+- **Lexical alone is not enough on this workload**: one question in five has no right document in the
+  first five, and an English question on a French corpus is answered in the first five 69 % of the time.
+  Identifiers are where it is at its best (100 % at five).
+- **Hybrid finds every answer in the first five** (42 of 42), which neither arm does alone.
+- **Hybrid is not better than the vector arm at rank 1**: 88.1 % against 95.2 %. On cross-lingual
+  questions the vector arm alone is right at rank 1 every time, the lexical arm 62.5 % of the time, and
+  the fusion follows the lexical arm for three of the sixteen: the right document moves down, never out
+  of the first five. A reranker, or a lower lexical weight for a cross-lingual deployment, is the lever;
+  neither was measured here.
+
+What it does not say: 42 questions written by one person who knows the engine are a small sample, and
+the gold marks a document, not a section. One corpus, one model. Ingest took 401 s for 1 097 sections,
+which is the single-threaded CPU embedding endpoint (0.37 s per section), not the engine. Query latency
+(p50 108 ms, p95 180 ms) includes one embedding call per query on that same endpoint.
+
 ## Regression gate
 
 `kb_eval` runs in CI (`.github/workflows/ci.yml`, job `retrieval`) against this repository's own
@@ -578,6 +632,118 @@ is the binding constraint and a re-rank follows. With 384 dimensions and synthet
 little about a real model's embedding geometry. The scalar kind is fixed when the index is built (changing
 it rebuilds at the next start), so each row above is its own ingest.
 
+### Second campaign: concurrent readers, saves during ingest, the exact scan, f16 at 1M
+
+**Synthetic, like everything in this section.** Same generated corpus (seed 42, 1M sections), ingested
+again; code: commit `c46ec53` (the exact scan for a selective reader, the concurrent harness). Same
+machine. The search runs were made one at a time on an otherwise idle machine; the two ingests shared it
+with other work, which is said where it matters. 100 queries per reader, default lexical profile.
+
+**Ingest, with and without saves.**
+
+| run | sections/s | RSS after ingest | peak RSS | data dir | of which vectors / DuckDB / FTS5 |
+|---|---|---|---|---|---|
+| 1M f32, a vector-index save every 20 000 documents | 765 | 4 527 MB | 6 738 MB | 5 926 MB | 1 629 / 2 757 / 1 539 MB |
+| 1M f16, no save during ingest | 911 | 3 733 MB | 6 066 MB | 5 194 MB | 897 / 2 758 / 1 539 MB |
+
+Both shared the machine (the f32 run with a test suite on three cores), so the two rates are not a
+comparison of scalar kinds. The f32 run made 5 saves while ingesting: 0.6 s, 2.0 s and 3.5 s (shortest,
+median, longest; the index grows between them). A batch here is 250 documents (2 500 sections): median
+2.5 s, and 4.3 s for the four batches that overlapped a save (8.6 s for the slowest of them). **A save
+slows the batch it overlaps by about two seconds; it does not stop ingestion.** The slowest batches are
+something else: about 1 % of batches take 30 s or more (p99 33.1 s, max 36.5 s), none of them during a
+save, and the f16 run, which made no save at all, shows the same tail (p99 31.6 s, max 33.4 s). Its cause
+was not investigated.
+
+**Restart, steady state** (saved index, margin 0), six runs: 14.4 to 15.9 s, RSS after start 2 778 MB
+(f32) and 2 051 MB (f16).
+
+**Search latency, sequential and concurrent** (`--threads N`: N workers share each reader's 100 queries).
+
+| scalar | workers | reader (measured visible) | p50 | p95 | p99 | queries/s |
+|---|---|---|---|---|---|---|
+| f32 | 1 | 48.6 % | 257.9 ms | 336.0 ms | 640.3 ms | 3.7 |
+| f32 | 1 | 4.89 % | 208.5 ms | 266.4 ms | 280.3 ms | 4.8 |
+| f32 | 1 | 0.19 % | 120.1 ms | 205.4 ms | 218.0 ms | 8.0 |
+| f32 | 4 | 48.6 % | 333.4 ms | 425.7 ms | 455.2 ms | 11.5 |
+| f32 | 4 | 4.89 % | 280.0 ms | 377.8 ms | 435.4 ms | 13.5 |
+| f32 | 4 | 0.19 % | 170.8 ms | 272.3 ms | 290.1 ms | 22.2 |
+| f32 | 8 | 48.6 % | 340.4 ms | 430.3 ms | 457.3 ms | 11.6 |
+| f32 | 8 | 4.89 % | 289.5 ms | 395.0 ms | 424.6 ms | 13.9 |
+| f32 | 8 | 0.19 % | 160.4 ms | 271.3 ms | 292.8 ms | 23.3 |
+| f16 | 1 | 48.6 % | 245.3 ms | 303.8 ms | 347.7 ms | 4.0 |
+| f16 | 1 | 4.89 % | 192.9 ms | 259.0 ms | 296.8 ms | 5.0 |
+| f16 | 1 | 0.19 % | 107.6 ms | 209.4 ms | 227.1 ms | 8.4 |
+| f16 | 4 | 48.6 % | 338.8 ms | 485.0 ms | 504.9 ms | 11.1 |
+| f16 | 4 | 4.89 % | 297.2 ms | 408.8 ms | 446.5 ms | 13.2 |
+| f16 | 4 | 0.19 % | 156.6 ms | 326.2 ms | 350.9 ms | 21.4 |
+
+Four workers on four cores give about three times the throughput of one (3.7 to 11.5 queries/s for the
+reader who sees half the corpus) for a median 30 % higher. **The eight-worker rows say nothing more than
+the four-worker ones**: the harness's runtime has one worker thread per core, a query occupies its thread,
+so no more than four queries were in flight and the other workers waited before their clock started. What
+a ninth concurrent client sees on four cores was not measured. On this machine the engine answers 11 to
+23 hybrid queries per second at 1M sections, depending on how much the reader may see.
+
+**The exact scan for a very selective reader** (`memory.vector.exact_scan_below`, default 5 000). The
+reader who sees 0.19 % of the corpus (about 1 900 sections) was the slowest of the first campaign, because
+the filtered graph walk visits many nodes to find ten it may return. Same store, same queries:
+
+| most selective reader (0.19 %) | p50 | p95 | p99 | exact scans / 100 queries |
+|---|---|---|---|---|
+| exact scan off (`--exact-scan-below 0`) | 330.0 ms | 435.6 ms | 459.2 ms | 0 |
+| exact scan on (default) | 120.1 ms | 205.4 ms | 218.0 ms | 100 |
+
+Its vector arm alone goes from 112.9 ms (first campaign) to 8.9 ms, and its recall is 1.000 by
+construction. The two other readers see more than 5 000 vectors, never take the exact scan (0 of 100) and
+are unchanged by the setting (242 and 200 ms with it off, 258 and 209 ms with it on).
+
+**Recall@10 and f16 at 1M** (30 queries per reader, exact top-10 by brute force inside the visible set).
+
+| scalar | 49 % reader | 5 % reader | 0.2 % reader | vector arm p50 (three readers) | RSS after start | saved vectors |
+|---|---|---|---|---|---|---|
+| f32 | 0.953 | 0.997 | 1.000 | 8.6 / 9.6 / 8.9 ms | 2 778 MB | 1 629 MB |
+| f16 | 0.947 | 0.997 | 1.000 | 7.8 / 9.0 / 9.3 ms | 2 051 MB | 897 MB |
+
+At 1M, f16 costs 0.6 point of recall for the least selective reader and nothing measurable for the
+others, saves 26 % of the resident memory and 45 % of the saved vector file (12 % of the data directory,
+which the DuckDB file dominates). Latency is the same within the noise of 100 queries.
+
+**Leak check**: 3 000 hits in each of the six search runs, 0 outside the reader's permissions, 0 empty
+answers.
+
+**Write throughput through the HTTP API** (`ops/bench/http_ingest.py`: 5 000 documents of 10 sections,
+100 documents per `POST /documents/batch`, 4 concurrent requests, 70 % of documents restricted, API keys
+on). No embedding provider is configured, so these rows measure the HTTP path, the plan, the DuckDB write
+and the lexical index, **not** the vector index: that is why one node here is ten times faster than the
+harness above, which also adds a vector per section to the graph. The cluster is three processes on this
+one machine (TLS between client and nodes, and for leader forwarding), so the three nodes share four cores.
+
+| target | sections/s | request p50 | p95 | max | failed requests |
+|---|---|---|---|---|---|
+| one node | 9 906 to 10 186 (two runs) | 328 to 347 ms | 565 to 583 ms | 853 ms | 0 of 50 |
+| three nodes, every request to the leader, **before the fix below** | **77** | 42.5 s | 51.4 s | 52.8 s | **20 of 50** |
+| three nodes, requests spread over the three, before the fix | 89 | 45.2 s | 50.4 s | 59.4 s | 0 of 50 |
+| three nodes, every request to the leader, after | 4 355 and 4 373 (two runs) | 835 and 876 ms | 1.2 s | 1.3 s | 0 of 50 |
+| three nodes, requests spread over the three, after | 5 120 and 4 999 | 686 and 682 ms | 1.5 s | 1.7 s | 0 of 50 |
+
+This measurement found two defects, fixed in the change that added these rows. A replicated write was
+applied **one row at a time** on every node (each row its own DuckDB transaction), where a single node
+applied the same rows as one batch: a request of 100 documents (1 000 rows, three Raft entries) took 42 s
+at the median. The leadership also moved in the middle of the first run (the error names the new leader),
+most likely because an apply that long keeps the leader from sending heartbeats within the election
+timeout (1.5 to 3 s); that was not instrumented. The requests the old leader had already accepted were
+then answered `500 CLUSTER_WRITE_ERROR` instead of the retryable `503 NOT_LEADER`, because the "has to
+forward request to" answer of the consensus library was not recognised: 20 of 50 requests failed that way.
+Both are fixed (a multi-row change-set is applied as one batch on every node; a write that lost the
+leadership is `NotLeader`). After the fix the three nodes hold the same counts (5 000 documents, 50 000
+sections, 3 506 restricted, per run, on each node), no request failed and no server log has an `ERROR`
+line. The "before" row of the spread run shared the machine with a compilation; the other rows ran alone.
+
+What the "after" rows do not say: the rate with an embedding model (the vector then travels in the Raft
+entry and each node inserts it in its own graph), the rate on three machines (here the nodes compete for
+four cores, a network adds latency), and anything about a cluster of 1M sections.
+
 ### What this does and does not establish
 
 - The saved index works at the sizes tested: restart is 2.5 s (200k) and 21 s (1M) against 123 s and 1 148 s
@@ -586,10 +752,12 @@ it rebuilds at the next start), so each row above is its own ingest.
 - RSS is about 2.7 MB per 1 000 sections at f32 in steady state, 4.5 MB right after ingest, and the data
   directory 6 MB per 1 000 sections. Scaling these to 3M by hand gives roughly 8 GB steady, 18 GB on disk,
   *labelled as an extrapolation from two points*, not a measurement.
-- Not established: relevance on a real corpus or model; latency under concurrent load (queries here run
-  one at a time); behaviour across a real cluster restart; ingest rate through the HTTP API and Raft
-  (the harness drives the engine directly and Raft apply is row by row); `document_prune_plan`, which loads
-  every chunk of a project, was not exercised at scale.
+- Concurrency and the HTTP write path were measured in the second campaign above (four concurrent readers;
+  one node and three nodes on one machine, without an embedding model).
+- Not established: relevance at this scale (the real-model evaluation above is 1 097 sections); more
+  concurrent readers than cores; behaviour across a real cluster restart at this size; the write rate of a
+  cluster with an embedding model, or on separate machines; the cause of the 30 s ingest batches (about
+  1 % of them); `document_prune_plan`, which loads every chunk of a project, was not exercised at scale.
 
 ## How to run the measurement tools
 
