@@ -222,13 +222,13 @@ async fn every_route_by_every_role() {
             "POST",
             "/search",
             json!({"project": "kb", "query": "zebra"}),
-            vec![SERVICE, ADMIN],
+            vec![READER, SERVICE, ADMIN],
         ),
         (
             "POST",
             "/read",
             json!({"project": "kb", "path": "c/1"}),
-            vec![SERVICE, ADMIN],
+            vec![READER, SERVICE, ADMIN],
         ),
         (
             "GET",
@@ -550,6 +550,33 @@ async fn the_leak_matrix_over_rest() {
         )
         .await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{key}");
+    }
+}
+
+/// The least privileged key that can use the index: it reads the unrestricted documents, and a
+/// restricted one does not exist for it, whether it searches or names the path.
+#[tokio::test]
+async fn a_reader_key_searches_and_reads_unrestricted_documents_only() {
+    let f = fx().await;
+    batch(
+        &f.app,
+        vec![
+            doc("open", "# T\n\nokapi for all\n", Value::Null),
+            doc("mine", "# T\n\nokapi for one\n", json!([A])),
+            doc("none", "# T\n\nokapi for nobody\n", json!([])),
+        ],
+    )
+    .await;
+    assert_eq!(search(&f.app, READER, None, "okapi").await, vec!["open"]);
+    for (path, expected) in [
+        ("open", StatusCode::OK),
+        ("mine", StatusCode::NOT_FOUND),
+        ("none", StatusCode::NOT_FOUND),
+        ("no-such-document", StatusCode::NOT_FOUND),
+    ] {
+        let body = json!({"project": "kb", "path": path});
+        let (s, b) = post(&f.app, "/read", READER, body).await;
+        assert_eq!(s, expected, "{path}: {b}");
     }
 }
 

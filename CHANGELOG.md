@@ -2,6 +2,12 @@
 
 All notable changes to Ecphoria will be documented in this file.
 
+## [0.3.1] - 2026-12-13
+
+### Bug Fixes
+
+- *(auth)* A `reader` key can search and read documents. `POST /api/v1/documents/search` and `/documents/read` answered it 403, although the documented visibility rule gives it the unrestricted documents: the role check allowed no `POST`, and the two routes are `POST` only because they carry a body. The least privileged key was therefore useless on the index, and the alternative was a `service` key, which may act for anyone. A `reader` sees unrestricted documents only, a restricted one answers 404 like one that does not exist, and sending principals is still 403 `PRINCIPALS_NOT_ALLOWED`. Nothing else opens: no write, no `/mcp`, no other `POST` search.
+
 ## [0.3.0] - 2026-12-13
 
 ### Features

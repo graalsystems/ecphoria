@@ -68,7 +68,9 @@ fn require(auth: &Auth, allowed: &[Role], what: &str) -> Result<(), Response> {
 }
 
 const WRITERS: &[Role] = &[Role::Writer, Role::Admin];
-const READERS: &[Role] = &[Role::Service, Role::Admin];
+/// Who may search and read. What each sees is `resolve_view`'s business: a `Reader` gets unrestricted
+/// documents only, and is refused if it sends principals.
+const READERS: &[Role] = &[Role::Reader, Role::Service, Role::Admin];
 
 /// Decode a JSON body, answering a malformed one in the error envelope.
 #[allow(clippy::result_large_err)]
@@ -689,7 +691,11 @@ pub async fn documents_search(
     body: Bytes,
 ) -> Response {
     bump("documents_search");
-    if let Err(r) = require(&auth, READERS, "search documents (service or admin only)") {
+    if let Err(r) = require(
+        &auth,
+        READERS,
+        "search documents (reader, service or admin only)",
+    ) {
         return r;
     }
     let req: SearchReq = match parse(&body) {
@@ -756,7 +762,11 @@ pub async fn documents_read(
     body: Bytes,
 ) -> Response {
     bump("documents_read");
-    if let Err(r) = require(&auth, READERS, "read documents (service or admin only)") {
+    if let Err(r) = require(
+        &auth,
+        READERS,
+        "read documents (reader, service or admin only)",
+    ) {
         return r;
     }
     let req: ReadReq = match parse(&body) {

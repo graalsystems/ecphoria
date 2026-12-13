@@ -141,8 +141,9 @@ from the request.
   plain memory write cannot widen a restricted section; only `/documents/acl` (or a document batch
   that states one) changes it.
 - An API key with an unknown role string is rejected when the configuration loads.
-- `service` keys may POST only `/documents/search`, `/documents/read`, the read-only tools of `/mcp`
-  and `GET /documents/stats`.
+- `service` keys may POST only `/documents/search`, `/documents/read` and the read-only tools of
+  `/mcp`; `reader` keys only `/documents/search` and `/documents/read`, where they see unrestricted
+  documents and nothing else. Both may `GET /documents/stats`.
 - `GET /documents/stats` is not an audience-free count: `writer`, `service` and `admin` keys get the
   whole tenant's counts (`restricted` included), but a `reader` key, which asserts no principals,
   counts only the unrestricted documents. `restricted` is 0 for it and a source or container that

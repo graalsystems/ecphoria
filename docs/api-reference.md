@@ -273,8 +273,8 @@ POST /api/v1/documents          # writer/admin; {path, content, project?, valid_
 POST /api/v1/documents/batch    # writer/admin; {project, documents:[{path, content, valid_from?, acl?, facets?, metadata?}]}
 POST /api/v1/documents/acl      # writer/admin; {project, updates:[{path, acl}]}  (null = unrestricted, [] = nobody)
 POST /api/v1/documents/expire   # writer/admin; {project, paths:[...]}
-POST /api/v1/documents/search   # service/admin; {project, query, k<=20, filters?, principals?}
-POST /api/v1/documents/read     # service/admin; {project, path, section?, filters?, principals?}
+POST /api/v1/documents/search   # reader/service/admin; {project, query, k<=20, filters?, principals?}
+POST /api/v1/documents/read     # reader/service/admin; {project, path, section?, filters?, principals?}
 GET  /api/v1/documents/stats    # counts by source/container, restricted documents (a reader counts only unrestricted documents)
 POST /api/v1/documents/prune    # now needs path_prefix or whole_project:true
 ```
@@ -285,13 +285,13 @@ or facet on identical text is updated in place (same row ids, stored vectors kep
 immediately in both the lexical and vector arms. More than 500 documents gives 400
 `TOO_MANY_DOCUMENTS`; a bad document goes to `errors` without failing the batch. In cluster mode the
 rows replicate through Raft (`MemoryUpsert`). Errors use the standard envelope with UPPERCASE codes.
-MCP: `search_documents`, `read_document`, `context_pack` (read-only tools, available to service and
-reader keys).
+MCP: `search_documents`, `read_document`, `context_pack` (read-only tools, available to service
+keys; a reader key cannot POST to `/mcp`).
 
 The search and read routes take the reader's **principals** from the body (`principals`) or the
 `X-Ecphoria-Principals` header (comma-separated; the body wins). Only a `service` or `admin` key may
 assert principals, any other role gets 403 `PRINCIPALS_NOT_ALLOWED`; with no principals only
-unrestricted documents are visible. `filters` narrows by `sources`, `containers`, `langs`,
+unrestricted documents are visible, which is all a `reader` key ever sees. `filters` narrows by `sources`, `containers`, `langs`,
 `labels`, `modified_after` / `modified_before` and `path_prefix`, and is applied inside both arms
 (not after the cut), so a narrow filter still returns `k` hits when `k` visible sections exist.
 The SQL and PG-wire paths cannot assert principals. See [security.md](./security.md).
