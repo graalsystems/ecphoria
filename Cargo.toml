@@ -128,7 +128,7 @@ regex = { version = "1", default-features = false, features = ["std", "perf", "u
 rust-stemmers = { version = "1" }
 
 # SQL parsing (visitor feature: AST rewriting for tenant scoping)
-sqlparser = { version = "0.53", features = ["visitor"] }
+sqlparser = { version = "0.64", features = ["visitor"] }
 
 # CLI
 clap = { version = "4", features = ["derive", "env"] }
