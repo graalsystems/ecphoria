@@ -385,8 +385,21 @@ back. It is also worth knowing when you write your own client.
 
 `kb_eval` runs in CI (`.github/workflows/ci.yml`, job `retrieval`) against this repository's own
 documentation — offline, BM25-only, no dataset download — and fails the build when overall recall@5
-drops below `KB_MIN_RECALL5`. The floor is 85%, deliberately under the measured BM25-only baseline
-of 90.3%: an alarm for regressions, not a target to optimise against.
+drops below `KB_MIN_RECALL5`. It runs twice, because one number was answering two questions:
+
+| run | corpus | floor | measured (2026-12-12) | what moves it |
+|---|---|---|---|---|
+| ranking gate | the documentation at a pinned commit (61 documents, 627 sections) | 86 % | 87.5 % (63 of 72) | code only |
+| alarm | the documentation as it stands (61 documents, 670 sections) | 80 % | 83.3 % (60 of 72) | code, and every page added |
+
+The gate started as a single run on the living documentation, floor 85 % under a measured 90.3 %. The
+documentation grew and the number went 90.3 % → 86.1 % → 83.3 % while the ranking code, on an unchanged
+corpus, went up (86.1 % → 87.5 %): 43 new sections about the vector index and retrieval took the place
+of three borderline answers (ranks 5 → 6, 5 → out, 2 → 6). A floor on a moving corpus ends up refusing
+documentation, so the regression gate now runs where only code can move it, one question under its
+measured value, and the living documentation stays what it was meant to be: an alarm, not a target.
+When the alarm rings and the gate holds, the corpus grew; `KB_TRACE=1` prints the rank and the first
+five subjects of every question, to compare two runs.
 
 The unit tests pin specific properties (recall survives corpus growth, a document sweep stays within
 its document, identifiers outrank prose). None of them measured *overall* recall, so a ranking
