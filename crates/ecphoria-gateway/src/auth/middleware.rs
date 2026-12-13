@@ -69,20 +69,26 @@ impl Role {
         }
     }
 
-    /// Method **and path** check. Identical to [`Self::allows_method`] except that `Service` may
-    /// additionally `POST` to the read-only document retrieval routes: those are POST because they
-    /// carry a body (query, filters, principals), not because they write. It may also `POST` the
-    /// MCP endpoint, whose JSON-RPC calls are POSTs; **which tools it may call there** is decided
-    /// per tool (`mcp::transport::READ_ONLY_TOOLS`), because the route cannot tell a read from a
-    /// write. Reader has no such exception — it cannot POST at all, so it cannot reach `/mcp`
-    /// (it may still `GET` the idle SSE stream) nor any POST search route.
+    /// Method **and path** check. Identical to [`Self::allows_method`] except that the read-only
+    /// roles (`Reader`, `Service`) may additionally `POST` to the document retrieval routes: those
+    /// are POST because they carry a body (query, filters, principals), not because they write.
+    /// What each sees there is not decided here: a `Reader` gets unrestricted documents only and is
+    /// refused if it sends principals (`auth::principals::resolve_view`), a `Service` gets the
+    /// documents of the principals it asserts. `Service` may also `POST` the MCP endpoint, whose
+    /// JSON-RPC calls are POSTs; **which tools it may call there** is decided per tool
+    /// (`mcp::transport::READ_ONLY_TOOLS`), because the route cannot tell a read from a write.
+    /// `Reader` has no such exception: it cannot reach `/mcp` (it may still `GET` the idle SSE
+    /// stream) nor any other POST search route.
     pub fn allows_request(&self, method: &Method, path: &str) -> bool {
         if self.allows_method(method) {
             return true;
         }
-        *self == Role::Service
-            && *method == Method::POST
-            && (SERVICE_POST_PATHS.iter().any(|p| path.ends_with(p)) || path == "/mcp")
+        *method == Method::POST
+            && match self {
+                Role::Reader => is_document_retrieval(path),
+                Role::Service => is_document_retrieval(path) || path == "/mcp",
+                _ => false,
+            }
     }
 
     /// Check whether this role may access admin-only paths.
@@ -91,8 +97,13 @@ impl Role {
     }
 }
 
-/// Read-only routes a `Service` key may `POST` to (suffix match, so it holds under any nesting).
-const SERVICE_POST_PATHS: &[&str] = &["/documents/search", "/documents/read"];
+/// The document routes that only read, though they are `POST` (suffix match, so it holds under any
+/// nesting).
+fn is_document_retrieval(path: &str) -> bool {
+    ["/documents/search", "/documents/read"]
+        .iter()
+        .any(|p| path.ends_with(p))
+}
 
 /// Why an API-key config entry was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -826,7 +837,7 @@ mod tests {
     }
 
     #[test]
-    fn service_is_exactly_as_read_only_as_reader_plus_document_retrieval() {
+    fn service_is_exactly_as_read_only_as_reader_plus_the_mcp_endpoint() {
         for m in [
             Method::GET,
             Method::HEAD,
@@ -843,10 +854,10 @@ mod tests {
                 "{m}"
             );
         }
-        // The only extra: POST on the read-only document retrieval routes.
+        // Both read-only roles may POST on the document retrieval routes, which only read.
         for path in ["/documents/search", "/api/v1/documents/read"] {
             assert!(Role::Service.allows_request(&Method::POST, path), "{path}");
-            assert!(!Role::Reader.allows_request(&Method::POST, path), "{path}");
+            assert!(Role::Reader.allows_request(&Method::POST, path), "{path}");
             assert!(!Role::Writer.allows_request(&Method::DELETE, path));
         }
         for path in [
@@ -864,6 +875,7 @@ mod tests {
             "/admin/backup",
         ] {
             assert!(!Role::Service.allows_request(&Method::POST, path), "{path}");
+            assert!(!Role::Reader.allows_request(&Method::POST, path), "{path}");
         }
         assert!(!Role::Service.allows_request(&Method::PUT, "/documents/search"));
         // The MCP endpoint is POST-only JSON-RPC: a service key may reach it (its tools are gated
