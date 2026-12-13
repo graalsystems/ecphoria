@@ -10,7 +10,7 @@ use ecphoria_core::{CoreConfig, EcphoriaEngine};
 use tower::ServiceExt;
 
 async fn router() -> axum::Router {
-    let mut config = CoreConfig::default();
+    let mut config = CoreConfig::in_memory();
     config.memory.episodic.db_path = ":memory:".into();
     config.memory.state.db_path = ":memory:".into();
     config.memory.cognition.db_path = ":memory:".into();

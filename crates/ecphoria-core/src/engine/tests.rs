@@ -98,7 +98,7 @@ async fn semantic_index_persists_across_reopen() {
     let p = |f: &str| tmp.path().join(f).to_string_lossy().to_string();
     // Fully file-backed: the index reload is (correctly) gated on episodic being file-backed too.
     let cfg = || {
-        let mut c = CoreConfig::default();
+        let mut c = CoreConfig::in_memory();
         c.memory.episodic.db_path = p("episodic.duckdb");
         c.memory.state.db_path = p("state.db");
         c.memory.cognition.db_path = p("mem.duckdb");
@@ -134,8 +134,8 @@ async fn semantic_index_persists_across_reopen() {
 /// Deterministic in-process embedding provider for cognition tests. Every text embeds to the
 /// same unit vector, so any two memories in a scope are exact near-duplicates (cosine = 1.0) —
 /// which deterministically drives the semantic dedup/merge path without a network backend.
-struct ConstEmbedding {
-    dim: usize,
+pub(crate) struct ConstEmbedding {
+    pub(crate) dim: usize,
 }
 
 #[async_trait::async_trait]
@@ -155,7 +155,7 @@ impl EmbeddingProvider for ConstEmbedding {
 
 /// Fully in-memory config so cognition tests don't touch `./data`.
 pub(crate) fn inmem_config() -> CoreConfig {
-    let mut c = CoreConfig::default();
+    let mut c = CoreConfig::in_memory();
     c.memory.episodic.db_path = ":memory:".into();
     c.memory.state.db_path = ":memory:".into();
     c.memory.cognition.db_path = ":memory:".into();
@@ -1966,7 +1966,7 @@ async fn event_vector_index_reloads_on_startup() {
         store.save(&idx_dir).unwrap();
     }
     // A file-backed engine pointed at that index_dir must RELOAD it (not start empty).
-    let mut c = CoreConfig::default();
+    let mut c = CoreConfig::in_memory();
     c.embedding.dimension = 4;
     c.memory.episodic.db_path = dir.path().join("ep.duckdb").to_string_lossy().into_owned();
     c.memory.state.db_path = dir.path().join("st.db").to_string_lossy().into_owned();
@@ -1979,6 +1979,62 @@ async fn event_vector_index_reloads_on_startup() {
         1,
         "event vector index must be reloaded from disk on startup"
     );
+}
+
+#[tokio::test]
+async fn a_first_start_finds_no_saved_event_index_and_a_broken_one_is_told_apart() {
+    use super::{read_saved_event_index, SavedEventIndex};
+    use crate::memory::semantic::{SemanticEntry, SemanticStore};
+    let dir = tempfile::tempdir().unwrap();
+
+    // Never saved: neither the directory nor its commit record exists. Not a failure.
+    let missing = dir.path().join("never-created");
+    assert!(matches!(
+        read_saved_event_index(&missing),
+        SavedEventIndex::Absent
+    ));
+    let empty = dir.path().join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    assert!(matches!(
+        read_saved_event_index(&empty),
+        SavedEventIndex::Absent
+    ));
+
+    // Saved and readable.
+    let saved = dir.path().join("saved");
+    let store = SemanticStore::with_dimension(4).unwrap();
+    store
+        .upsert(&SemanticEntry {
+            id: uuid::Uuid::new_v4(),
+            content: "hello".into(),
+            embedding: vec![0.1, 0.2, 0.3, 0.4],
+            metadata: serde_json::json!({}),
+        })
+        .await
+        .unwrap();
+    store.save(&saved).unwrap();
+    match read_saved_event_index(&saved) {
+        SavedEventIndex::Loaded(s) => assert_eq!(s.len(), 1),
+        _ => panic!("a saved index must be reloaded"),
+    }
+
+    // Saved and broken: the commit record is there, what it describes cannot be read.
+    std::fs::write(saved.join("metadata.json"), b"{ not json").unwrap();
+    assert!(matches!(
+        read_saved_event_index(&saved),
+        SavedEventIndex::Unreadable(_)
+    ));
+
+    // And a file-backed engine on a fresh directory starts with an empty index.
+    let mut c = CoreConfig::in_memory();
+    c.embedding.dimension = 4;
+    c.memory.episodic.db_path = dir.path().join("ep.duckdb").to_string_lossy().into_owned();
+    c.memory.state.db_path = dir.path().join("st.db").to_string_lossy().into_owned();
+    c.memory.cognition.db_path = dir.path().join("cog.duckdb").to_string_lossy().into_owned();
+    c.runtime.db_path = ":memory:".into();
+    c.memory.semantic.index_dir = missing.to_string_lossy().into_owned();
+    let engine = EcphoriaEngine::new(c).await.unwrap();
+    assert_eq!(engine.semantic_count(), 0);
 }
 
 #[test]
@@ -2378,7 +2434,7 @@ async fn lexical_index_survives_reopen_and_rebuilds_when_deleted() {
     let tmp = tempfile::TempDir::new().unwrap();
     let p = |f: &str| tmp.path().join(f).to_string_lossy().to_string();
     let cfg = || {
-        let mut c = CoreConfig::default();
+        let mut c = CoreConfig::in_memory();
         c.memory.episodic.db_path = p("episodic.duckdb");
         c.memory.state.db_path = p("state.db");
         c.memory.cognition.db_path = p("mem.duckdb");
@@ -3934,4 +3990,118 @@ async fn one_missing_file_inside_a_directory_artifact_still_fails() {
         .expect_err("a directory artifact with a hole in it is not a backup");
     assert!(err.to_string().contains("backup incomplete"), "{err}");
     assert!(err.to_string().contains("load.sql"), "{err}");
+}
+
+// ── Applying a change-set: batched when it can be ───────────────────────────────────────────
+
+/// A replicated document batch is hundreds of rows per Raft entry. Written one row at a time
+/// (each its own DuckDB transaction) an entry held the Raft apply for seconds: on a three-node
+/// cluster that was 77 sections/s and a leader that missed its heartbeats under load.
+#[tokio::test]
+async fn a_change_set_of_many_rows_is_written_as_one_batch() {
+    let engine = EcphoriaEngine::new(inmem_config()).await.unwrap();
+    let scope = MemoryScope::tenant("acme");
+    let rows: Vec<MemoryRow> = (0..300)
+        .map(|i| MemoryRow {
+            memory: Memory::new(scope.clone(), format!("section {i} about the quorum lease")),
+            embedding: None,
+        })
+        .collect();
+    let first = rows[0].memory.id;
+
+    assert_eq!(engine.memory_apply_rows(rows.clone()).await.unwrap(), 300);
+    assert_eq!(
+        engine.memory_store.single_row_writes(),
+        0,
+        "300 new rows must not be 300 single-row transactions"
+    );
+    assert_eq!(engine.memory_count().await.unwrap(), 300);
+
+    // Replayed (a restart re-applies a committed entry): same rows, still no row-at-a-time write.
+    assert_eq!(engine.memory_apply_rows(rows).await.unwrap(), 300);
+    assert_eq!(engine.memory_store.single_row_writes(), 0);
+    assert_eq!(engine.memory_count().await.unwrap(), 300);
+    assert!(engine.memory_store.get(first).await.unwrap().is_some());
+}
+
+/// The batched write appends new rows without conflict handling, so a change-set that names an
+/// id twice stays on the row-at-a-time path, where the later row wins.
+#[tokio::test]
+async fn a_change_set_naming_an_id_twice_keeps_the_later_row() {
+    let engine = EcphoriaEngine::new(inmem_config()).await.unwrap();
+    let scope = MemoryScope::tenant("acme");
+    let mut v1 = Memory::new(scope.clone(), "the lease lasts ten seconds");
+    v1.subject = Some("lease".into());
+    let mut v2 = v1.clone();
+    v2.content = "the lease lasts thirty seconds".into();
+    let id = v1.id;
+
+    let rows = vec![
+        MemoryRow {
+            memory: v1,
+            embedding: None,
+        },
+        MemoryRow {
+            memory: v2,
+            embedding: None,
+        },
+    ];
+    assert_eq!(engine.memory_apply_rows(rows).await.unwrap(), 2);
+    assert_eq!(engine.memory_store.single_row_writes(), 2);
+    assert_eq!(engine.memory_count().await.unwrap(), 1);
+    let kept = engine.memory_store.get(id).await.unwrap().unwrap();
+    assert_eq!(kept.content, "the lease lasts thirty seconds");
+}
+
+/// The graph a replica derives from a memory's text does not depend on the write path.
+#[tokio::test]
+async fn a_batched_change_set_still_derives_the_graph() {
+    let mut cfg = inmem_config();
+    cfg.memory.cognition.auto_graph = true;
+    let engine = EcphoriaEngine::new(cfg).await.unwrap();
+    let scope = MemoryScope::tenant("acme");
+    let row = |text: &str| MemoryRow {
+        memory: Memory::new(scope.clone(), text),
+        embedding: None,
+    };
+
+    // One row: the row-at-a-time path.
+    let alone = EcphoriaEngine::new({
+        let mut c = inmem_config();
+        c.memory.cognition.auto_graph = true;
+        c
+    })
+    .await
+    .unwrap();
+    let single = row("Alice manages Bob");
+    let triples = crate::memory::cognition::extract_triples(&single.memory.content);
+    assert!(
+        !triples.is_empty(),
+        "the fixture sentence must yield a triple"
+    );
+    alone.memory_apply_rows(vec![single]).await.unwrap();
+    let want = alone
+        .memory_store
+        .list_edges_all("acme", 100)
+        .await
+        .unwrap()
+        .len();
+    assert!(want > 0);
+
+    // The same sentence beside another row: the batched path.
+    engine
+        .memory_apply_rows(vec![
+            row("Alice manages Bob"),
+            row("nothing to extract here"),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(engine.memory_store.single_row_writes(), 0);
+    let got = engine
+        .memory_store
+        .list_edges_all("acme", 100)
+        .await
+        .unwrap()
+        .len();
+    assert_eq!(got, want);
 }

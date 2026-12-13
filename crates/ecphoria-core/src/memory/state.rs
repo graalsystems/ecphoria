@@ -63,14 +63,12 @@ impl StateStore {
         }
         .map_err(|e| crate::Error::State(format!("failed to open state db: {e}")))?;
 
-        // Durability: WAL mode survives process crashes, NORMAL sync is safe with WAL,
-        // busy_timeout avoids SQLITE_BUSY under concurrent access.
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=NORMAL;
-             PRAGMA busy_timeout=5000;",
-        )
-        .map_err(|e| crate::Error::State(format!("failed to set pragmas: {e}")))?;
+        // Durability: WAL mode survives process crashes, NORMAL sync is safe with WAL, and the
+        // busy timeout avoids SQLITE_BUSY under concurrent access. The opening itself is patient
+        // with a concurrent opener: a state store that cannot be opened stops the start, so
+        // losing a race for the file must not be an error.
+        crate::sqlite::open_in_wal(&conn)
+            .map_err(|e| crate::Error::State(format!("failed to set pragmas: {e}")))?;
 
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS state (
@@ -467,6 +465,27 @@ impl Default for StateStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Same race as the run store: several opens of a file that does not exist yet must wait for
+    /// each other, since a state store that cannot be opened now stops the start.
+    #[test]
+    fn opening_the_same_new_file_from_many_threads_never_fails() {
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("state.db");
+            let handles: Vec<_> = (0..16)
+                .map(|_| {
+                    let path = path.clone();
+                    std::thread::spawn(move || StateStore::open(&path).map(|_| ()))
+                })
+                .collect();
+            for h in handles {
+                h.join()
+                    .unwrap()
+                    .expect("a concurrent open must wait, not fail");
+            }
+        }
+    }
 
     #[tokio::test]
     async fn get_missing_key_returns_none() {

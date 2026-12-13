@@ -154,6 +154,69 @@ async fn run_agent_loops_tool_then_answers_and_journals_steps() {
     assert!(steps.iter().any(|s| s["event_type"] == "llm_answer"));
 }
 
+/// An engine-driven run has no person behind it, so its `search` tool holds no principals: a
+/// memory restricted to anybody (or to nobody) must not reach the model through the journal.
+#[tokio::test]
+async fn agent_run_search_tool_sees_unrestricted_memories_only() {
+    use crate::llm::CompletionProvider;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Scripted {
+        calls: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl CompletionProvider for Scripted {
+        async fn complete(&self, _system: &str, _user: &str) -> crate::Result<String> {
+            Ok(match self.calls.fetch_add(1, Ordering::SeqCst) {
+                0 => "TOOL search: cats".to_string(),
+                _ => "done".to_string(),
+            })
+        }
+        fn model_name(&self) -> &str {
+            "scripted"
+        }
+    }
+
+    let mut engine = EcphoriaEngine::new(inmem_config()).await.unwrap();
+    engine.completion = Some(std::sync::Arc::new(Scripted {
+        calls: AtomicUsize::new(0),
+    }));
+    let scope = MemoryScope {
+        tenant_id: "default".into(),
+        agent_id: Some("a1".into()),
+        ..Default::default()
+    };
+    for (subject, text, acl) in [
+        ("cats/open", "cats are fluffy", None),
+        (
+            "cats/hr",
+            "cats cost the hr budget a fortune",
+            Some(vec!["group:hr".to_string()]),
+        ),
+        ("cats/nobody", "cats are sealed for nobody", Some(vec![])),
+    ] {
+        let mut input = MemoryInput::new(scope.clone(), text).with_subject(subject);
+        if let Some(a) = acl {
+            input = input.with_acl(a);
+        }
+        engine.memory_add(input).await.unwrap();
+    }
+    let run = engine
+        .run_agent("default", "a1", "tell me about cats", 5)
+        .await
+        .unwrap();
+    let trace = serde_json::to_string(&engine.run_trace(run.id).await.unwrap()).unwrap();
+    assert!(trace.contains("cats are fluffy"), "{trace}");
+    assert!(
+        !trace.contains("hr budget"),
+        "restricted content reached a run: {trace}"
+    );
+    assert!(
+        !trace.contains("sealed for nobody"),
+        "restricted content reached a run: {trace}"
+    );
+}
+
 #[tokio::test]
 async fn triggers_register_match_and_fire_runs() {
     let engine = EcphoriaEngine::new(inmem_config()).await.unwrap();

@@ -23,6 +23,9 @@ pub enum Error {
     #[error("bind error: {0}")]
     Bind(String),
 
+    #[error("tls error: {0}")]
+    Tls(String),
+
     #[error(transparent)]
     Core(#[from] ecphoria_core::Error),
 

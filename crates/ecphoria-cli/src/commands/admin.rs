@@ -176,8 +176,24 @@ pub async fn memory(url: &str, action: MemoryCmd) -> anyhow::Result<()> {
                 .await?
         }
         MemoryCmd::Reembed => {
-            c.post_json("/api/v1/admin/memory/reembed", serde_json::json!({}))
-                .await?
+            // One call is one page: follow `next_cursor` until the corpus has been walked.
+            let (mut total, mut scanned, mut pages) = (0u64, 0u64, 0u64);
+            let mut cursor: Option<String> = None;
+            loop {
+                let body = match &cursor {
+                    Some(c) => serde_json::json!({ "cursor": c }),
+                    None => serde_json::json!({}),
+                };
+                let page = c.post_json("/api/v1/admin/memory/reembed", body).await?;
+                total += page["reembedded"].as_u64().unwrap_or(0);
+                scanned += page["scanned"].as_u64().unwrap_or(0);
+                pages += 1;
+                match page["next_cursor"].as_str() {
+                    Some(next) if pages < 1_000_000 => cursor = Some(next.to_string()),
+                    _ => break,
+                }
+            }
+            serde_json::json!({ "reembedded": total, "scanned": scanned, "pages": pages })
         }
         MemoryCmd::Scopes => c.get_json("/api/v1/schema/memory-scopes").await?,
     };

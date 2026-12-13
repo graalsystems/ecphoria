@@ -104,6 +104,69 @@ cannot gain instruction rank. The response cache is keyed by **(tenant, user, re
 fingerprint)**, so a RAG-augmented answer is never replayed across users or after the underlying
 memories change; vector-similarity cache hits are opt-in (`gateway.llm_cache_similarity`).
 
+## Per-document permissions
+
+Every document section (and every memory) carries an optional audience, its **ACL**. Ecphoria
+enforces it on every read path; *who a person is* stays the business of the calling integration.
+
+**What a principal is.** An opaque string, compared exactly and case-sensitively. By convention
+`user:<lowercased email>`, `group:<directory object id>`, `atlassian:<accountId>` and `org:all`, but
+Ecphoria assigns them no meaning. A section is visible to a caller holding the principal set `P` iff
+its ACL is `null` (unrestricted) or intersects `P`. An empty list `[]` is **not** `null`: it means
+visible to nobody. A principal the source could not resolve stays an opaque string that matches
+nobody. ACLs are stored once per distinct set (content-addressed `acl_set` id), so a corpus of
+millions of sections with a few thousand distinct audiences costs a few thousand sets.
+
+**Who may assert principals.** Only the `service` role (a read-only key meant for a server-side
+integration, `<secret>@<tenant>:service`) and `admin`. They send the principals of the person they
+act for in the body (`principals`) or the `X-Ecphoria-Principals` header (comma-separated; the body
+wins). Any other role that sends principals, even an empty list, is answered **403
+`PRINCIPALS_NOT_ALLOWED`**: a `reader`, `writer` or `agent` key can never widen its own view by
+claiming `org:all`. More than 1 000 principals is a 400. The role is derived from the key, never
+from the request.
+
+**Fail-closed rules.**
+
+- A caller that asserts no principals sees only unrestricted rows, on every read path.
+- Exception, by design: `admin`, and any caller when auth is disabled (dev mode), **bypass** the
+  filter *when they assert no principals*; asserting some (even `[]`) filters them like `service`.
+- A section the caller may not see, or that the request's filters exclude, answers **404** like a
+  section that does not exist: existence is not disclosed.
+- The lexical and vector arms filter on the audience *inside* the search (SQL for FTS5,
+  `filtered_search` for the HNSW graph) and every candidate is then re-read from DuckDB and checked
+  again, so a stale index entry can cost a result slot but cannot show a row. A vector-index entry
+  whose attributes are unknown is rejected, never treated as unrestricted. The audience therefore
+  reaches no rerank prompt, no auto-RAG context and no excerpt.
+- A write that states no audience inherits the audience of the row it confirms or replaces, so a
+  plain memory write cannot widen a restricted section; only `/documents/acl` (or a document batch
+  that states one) changes it.
+- An API key with an unknown role string is rejected when the configuration loads.
+- `service` keys may POST only `/documents/search`, `/documents/read`, the read-only tools of `/mcp`
+  and `GET /documents/stats`.
+- `GET /documents/stats` is not an audience-free count: `writer`, `service` and `admin` keys get the
+  whole tenant's counts (`restricted` included), but a `reader` key, which asserts no principals,
+  counts only the unrestricted documents. `restricted` is 0 for it and a source or container that
+  holds only restricted documents does not appear in `by_source` / `by_container`.
+
+**SQL and PG-wire.** SQL (`/query`, PG-wire, gRPC `Query`, the MCP `query` tool) cannot assert
+principals. A non-admin caller sees there only rows with no ACL; an admin there is a bypass caller.
+Do not hand a SQL-capable key to someone who must not read restricted sections.
+
+**What bypasses the filter by design** (tenant-admin tooling, not retrieval):
+
+- an `admin` key that asserts no principals (and every request when auth is disabled);
+- `/admin/tenants/{t}/export` returns the whole tenant, restricted rows included;
+- the outbound CDC sink (`/memories/watch` and sink forwarders) emits every change.
+
+Treat each as holding the data of every audience in the tenant. An architecture test
+(`auth/acl_guard.rs`) fails the build if a gateway handler reads without a view or uses
+`AclView::Bypass` outside an allowlist.
+
+**What is not claimed.** Ecphoria trusts the principals a `service` key asserts: it cannot tell that
+the person is who the integration says. Permissions are as fresh as the last `/documents/acl` or
+re-ingest; there is no inheritance and no per-field redaction. See the
+[threat model](threat-model.md) for the keys that matter most.
+
 ## Tool gateway (SSRF)
 
 Registering a downstream MCP server validates the URL shape; **each outbound tool call** then
@@ -170,6 +233,13 @@ gh attestation verify oci://ghcr.io/graalsystems/ecphoria:<tag> --repo graalsyst
 ```
 
 CI also runs `cargo-audit` (RUSTSEC advisories) and `cargo-deny` (license/ban policy) on every build.
+
+## TLS on the HTTP port
+
+`gateway.tls.cert_path` / `key_path` make the REST/MCP/proxy port serve https only, with the
+certificate reloaded from disk when it changes. A half-configured pair refuses to start. The gRPC
+port (9432) serves TLS with the same certificate and the same reload (ALPN `h2` only; a plaintext
+gRPC client is refused, no fallback). The Raft RPC identity is unchanged (see below). Operational detail: `docs/deployment.md`, "Gateway TLS".
 
 ## Cluster (Raft) security
 

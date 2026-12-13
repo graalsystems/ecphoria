@@ -12,7 +12,7 @@ fn app() -> axum::Router {
 
 async fn app_with_engine() -> axum::Router {
     let engine = Arc::new(
-        ecphoria_core::EcphoriaEngine::new(ecphoria_core::CoreConfig::default())
+        ecphoria_core::EcphoriaEngine::new(ecphoria_core::CoreConfig::in_memory())
             .await
             .unwrap(),
     );

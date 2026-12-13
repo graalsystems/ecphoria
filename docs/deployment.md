@@ -194,6 +194,11 @@ helm install ecphoria deploy/helm/ecphoria/ -f values-production.yaml
 | `image.repository` | `ghcr.io/graalsystems/ecphoria` | Docker image |
 | `image.tag` | `latest` | Image tag |
 | `config.cluster.enabled` | `true` | Enable Raft consensus |
+| `config.memory.lexical.profile` / `languages` / `defaultLanguage` | `default` / `[fr, en]` / `""` | [Lexical profile](#multilingual-search) |
+| `config.memory.cognition.dbPath` | `/data/memories.duckdb` | Explicit, so the cognition store never resolves against the read-only root |
+| `config.embedding.dimension` / `queryPrefix` / `documentPrefix` | `768` / `""` / `""` | Embedding vector size and prefixes (`ECPHORIA_EMBEDDING__*`) |
+| `config.gateway.tls.existingSecret` | `""` | Secret with `tls.crt` + `tls.key`: [Gateway TLS](#gateway-tls) |
+| `config.gateway.requestTimeoutSecs` / `documentsTimeoutSecs` | `30` / `300` | HTTP deadlines |
 | `config.gateway.authEnabled` | `false` | Enable API key auth |
 | `config.gateway.apiKeys` | `[]` | List of valid API keys |
 | `config.gateway.mcpEnabled` | `true` | Enable the MCP server |
@@ -266,6 +271,9 @@ All optional; empty / `0` / `false` means "off / use default". Comma-separated l
 | `gateway.oidc.jwks_uri` | `ECPHORIA_GATEWAY__OIDC__JWKS_URI` | | JWKS URI (defaults to `<issuer>/.well-known/jwks.json` if empty) |
 | `gateway.oidc.audience` | `ECPHORIA_GATEWAY__OIDC__AUDIENCE` | | Expected `aud` claim |
 | `gateway.oidc.role_claim` | `ECPHORIA_GATEWAY__OIDC__ROLE_CLAIM` | `roles` | JWT claim carrying RBAC roles |
+| `gateway.tls.cert_path` / `key_path` | `ECPHORIA_GATEWAY__TLS__CERT_PATH` / `..__KEY_PATH` | | PEM cert+key: the HTTP port (8432: REST, MCP, proxy, `/health`, `/metrics`, Raft RPC routes) then serves **https only**; a plain-http client is refused. The gRPC port (9432) serves TLS with the same certificate and reload (h2 only), no clear-text fallback. Both or neither: one without the other refuses to start. See [Gateway TLS](#gateway-tls) |
+| `gateway.request_timeout_secs` | `ECPHORIA_GATEWAY__REQUEST_TIMEOUT_SECS` | `30` | HTTP request deadline. A hit answers `504` with `{"error":{"code":"REQUEST_TIMEOUT"}}`; retrying is safe |
+| `gateway.documents_timeout_secs` | `ECPHORIA_GATEWAY__DOCUMENTS_TIMEOUT_SECS` | `300` | Deadline for document **writes** (`POST /api/v1/documents`, `/batch`, `/acl`, `/expire`, `/prune`); `0` = the default (`300`). A re-sent batch is idempotent (unchanged sections are confirmed, not duplicated). In a cluster, a follower forwarding a write to the leader waits as long as the longer of the two deadlines |
 | `gateway.pg_tls.cert_path` / `key_path` | `ECPHORIA_GATEWAY__PG_TLS__CERT_PATH` / `..__KEY_PATH` | | PEM cert+key enabling TLS on the PG-wire listener (encrypts the password = API key in transit) |
 
 ### Admin console theme
@@ -323,6 +331,7 @@ LLM fact extraction and graph auto-population are opt-in.
 | `memory.cognition.read_pool_size` | `ECPHORIA_MEMORY__COGNITION__READ_POOL_SIZE` | `8` | Read-connection count (query concurrency) |
 | `memory.cognition.max_memories_per_scope` | `ECPHORIA_MEMORY__COGNITION__MAX_MEMORIES_PER_SCOPE` | `0` | Per-scope active-memory cap (0 = unlimited) |
 | `memory.cognition.retrieval_scan_cap` | `ECPHORIA_MEMORY__COGNITION__RETRIEVAL_SCAN_CAP` | `2048` | Ranked candidates carried forward per query (BM25 + vector). **Not** a cap on how much of the corpus is searched — the lexical arm's FTS5 index covers the whole scope. Wider is better on the KB eval (`docs/benchmarks-kb.md`), and it is also **the** read-latency lever: 540 ms p95 at 2048 vs 24 ms at 512 on a 20k-memory corpus under 50 reads/s, with no measurable recall cost *at that size* (`docs/benchmarks-tranibor.md`). Measure your own corpus before narrowing it |
+| `memory.cognition.retrieval_lexical_max_examined` | `ECPHORIA_MEMORY__COGNITION__RETRIEVAL_LEXICAL_MAX_EXAMINED` | `20000` | Work bound of the lexical arm for a caller whose ACL view is selective: the FTS5 index enumerates ranked matches best-first until it has found enough *permitted* ones, and gives up after examining this many (logged as a warning and counted in `ecphoria_lexical_acl_ceiling_total`). Irrelevant to a tenant without per-memory ACLs, and to admins. Raise it if that counter moves |
 | `memory.cognition.retrieval_pool` | `ECPHORIA_MEMORY__COGNITION__RETRIEVAL_POOL` | `50` | Fused pool kept after RRF for blend + rerank |
 | `memory.cognition.graph_expansion` | `ECPHORIA_MEMORY__COGNITION__GRAPH_EXPANSION` | `false` | Query-time knowledge-graph expansion in `memory_search` |
 | `memory.cognition.auto_graph` | `ECPHORIA_MEMORY__COGNITION__AUTO_GRAPH` | `false` | Auto-populate graph edges from each added memory |
@@ -332,6 +341,71 @@ LLM fact extraction and graph auto-population are opt-in.
 | `memory.cognition.retrieval_lexical_weight` | `ECPHORIA_MEMORY__COGNITION__RETRIEVAL_LEXICAL_WEIGHT` | `1.0` | Weighted-RRF weight of the lexical (BM25) arm |
 | `memory.cognition.contradiction_review` | `ECPHORIA_MEMORY__COGNITION__CONTRADICTION_REVIEW` | `false` | HITL: contradictions queue for review instead of auto-superseding |
 | `memory.cognition.decay_interval_secs` | `ECPHORIA_MEMORY__COGNITION__DECAY_INTERVAL_SECS` | `0` | Leader forgets decayed memories on this interval (0 = off) |
+
+### Memory — vector index
+
+The memory layer's HNSW index is **derived** from DuckDB, never a source of truth. It is saved
+to `<memories.duckdb>.vectors/` (written under a temporary name and renamed, with a `header.json`
+written last as the commit record) and loaded at boot, so a restart costs a verification and a
+diff against the table instead of re-parsing every embedding. ACL and facet attributes are **not**
+saved: boot re-derives them from the rows, so they cannot drift from the table.
+
+| Setting | Env Var | Default | Description |
+|---------|---------|---------|-------------|
+| `memory.vector.scalar` | `ECPHORIA_MEMORY__VECTOR__SCALAR` | `f32` | Stored precision: `f32`, `f16` or `i8`. Changing it rebuilds the index at the next start (the header records it) |
+| `memory.vector.persist` | `ECPHORIA_MEMORY__VECTOR__PERSIST` | `true` | Save and load the index |
+| `memory.vector.dir` | `ECPHORIA_MEMORY__VECTOR__DIR` | `""` | Save directory; empty = next to the cognition database; `:memory:` disables |
+| `memory.vector.save_interval_secs` | `ECPHORIA_MEMORY__VECTOR__SAVE_INTERVAL_SECS` | `300` | Periodic save when something changed (0 = on shutdown only) |
+| `memory.vector.save_after_writes` | `ECPHORIA_MEMORY__VECTOR__SAVE_AFTER_WRITES` | `50000` | Also save after this many index writes |
+| `memory.vector.replay_margin_secs` | `ECPHORIA_MEMORY__VECTOR__REPLAY_MARGIN_SECS` | `120` | Rows written this close to the save's watermark are re-read at boot (clock skew and in-flight writes) |
+| `memory.vector.exact_scan_below` | `ECPHORIA_MEMORY__VECTOR__EXACT_SCAN_BELOW` | `5000` | A filtered vector search whose visible set is bounded by at most this many entries (the ACL sets the caller holds, or the containers it names) reads those vectors back and ranks them exactly instead of walking the graph. `0` = never. Counted in `ecphoria_vector_filtered_searches_total{path="exact"\|"graph"}` |
+
+What happens at boot, in order: the header is checked (kind, format version, dimension, scalar,
+metric, connectivity, file sizes, the graph's own metadata, no duplicate ids); **any** refusal is a
+logged rebuild from DuckDB, never a crash. Then the index is reconciled against the table by keyset
+paging: rows added after the save are inserted, rows expired or deleted are removed, rows whose
+permissions or facets changed are updated in place, and rows rewritten within the replay margin are
+re-read. A re-embedding (model change) invalidates the saved copy the first time it happens after a
+save, so a crash before the next save rebuilds rather than serving stale vectors. A crash costs, at
+worst, a rebuild; correctness never depends on the saved files.
+
+The lexical (FTS5) index is kept across a **clean** restart when its fingerprint of the active rows
+matches; a crash, a profile change or any divergence rebuilds it, 5 000 rows per transaction.
+
+**One process per data directory.** The cognition database is opened by one process at a time. A
+second process on the same directory, an unreadable file or a failed migration **stops the start**
+with the reason in the log. Earlier versions fell back to an empty store in memory and went on: the
+node answered as if the base were empty and emptied its on-disk indexes against it. The same holds
+for every other store: the episodic (`episodic.duckdb`), state (`state.db`) and run (`runs.db`)
+databases each refuse to start rather than serve an empty copy, with the path in an `error` log. Only
+the two rebuildable indexes (the event vector index and the lexical index) fall back to an empty one;
+that is logged at `error` and counted in `ecphoria_index_open_failures_total{index}`.
+
+**During a bulk load.** A save writes the whole index of a scope and holds that scope's lock while
+it does, so searches and writes on that scope wait for it. With the default
+`save_after_writes = 50000`, a loader writing about a thousand sections a second triggers one every
+minute or so, each larger than the last. The cost of that was not measured here. For an initial load
+of millions of sections, raising `save_after_writes` (or setting it to `0` and relying on the
+interval and the shutdown save) trades a longer reconcile after a crash for fewer saves.
+
+**Clusters.** Each node keeps its own saved index. The Raft log and `last_applied` are persistent;
+the engine reconciles its index against DuckDB at construction and Raft then replays the log
+idempotently on top. Installing a snapshot clears and rebuilds the index. The Raft log format is
+unchanged.
+
+**Memory sizing.** Measured figures (synthetic corpus, 384 dimensions, see
+[`benchmarks-kb.md`](benchmarks-kb.md#scale-and-acls-synthetic-corpus)); RSS after a cold start with the saved index:
+| sections (384-d) | f32 | f16 | i8 |
+|---|---|---|---|
+| 200k | 599 MB | 436 MB | 375 MB |
+| 1M | 2 744 MB | not run | not run |
+
+That is about 2.7 MB of resident memory per 1 000 sections at f32 (plus up to 1.5x while ingesting),
+and about 6 MB of disk per 1 000 sections (about half of it DuckDB, which keeps the embeddings as JSON text,
+a quarter the vector file, a quarter the FTS5 index). Restart: 2.5 s (200k) and 21 s (1M) with the saved
+index and nothing written since, against 123 s and 1 148 s without it. A bulk load immediately before a
+restart makes the margin re-read the last two minutes of rows. Latency, recall and the caveats are in the
+benchmark; it is a synthetic corpus and sizes the engine only.
 
 ### Memory — promotion (webhook events → memories)
 
@@ -371,9 +445,113 @@ than slowing the search. See `docs/benchmarks-kb.md` for the queries worth runni
 | `embedding.provider` | `ECPHORIA_EMBEDDING__PROVIDER` | `none` | `ollama` \| `openai` \| `local` (in-process ONNX, build `--features embed-local`) \| `none`. The shipped `ecphoria.toml` sets `ollama`; the built-in default (no config file) is `none` |
 | `embedding.model` | `ECPHORIA_EMBEDDING__MODEL` | `nomic-embed-text` | Model name |
 | `embedding.dimension` | `ECPHORIA_EMBEDDING__DIMENSION` | `768` | Vector dimension |
+| `embedding.query_prefix` / `document_prefix` | `ECPHORIA_EMBEDDING__QUERY_PREFIX` / `..__DOCUMENT_PREFIX` | derived | Text prepended before embedding a query / a stored passage. Unset = derived from the model name (e5 → `query: ` / `passage: `, nomic → `search_query: ` / `search_document: `); `""` = none |
 | `embedding.batch_size` | `ECPHORIA_EMBEDDING__BATCH_SIZE` | `64` | Max texts per embedding API call |
 | `embedding.ollama_url` | `ECPHORIA_EMBEDDING__OLLAMA_URL` | `http://localhost:11434` | Ollama server URL |
 | `embedding.openai_api_key` | `ECPHORIA_EMBEDDING__OPENAI_API_KEY` | | OpenAI API key |
+
+### Multilingual search
+
+The lexical arm (BM25 over an FTS5 candidate index) has two profiles, `memory.lexical.profile`
+(`ECPHORIA_MEMORY__LEXICAL__PROFILE`):
+
+| | `default` | `multilingual` |
+|--|--|--|
+| FTS5 tokenizer | `porter unicode61 tokenchars '-_.'` (English stemming) | `unicode61 remove_diacritics 2 tokenchars '-_.'` (no stemming at index time) |
+| Query | exact terms | exact terms OR'd with a prefix on the stem (`factur*`) |
+| Second stage | English-minded scoring | per-language Snowball stem + stop words, accents folded identically to the tokenizer |
+| Cost | none | a wider candidate set (prefix) which stage two narrows again |
+
+```toml
+[memory.lexical]
+profile = "multilingual"
+languages = ["fr", "en"]      # env: ECPHORIA_MEMORY__LEXICAL__LANGUAGES=fr,en
+default_language = ""         # language of a row with no `doc_lang` facet
+```
+
+- A row is read in its `doc_lang` facet when it has one, else in `default_language`. With the empty
+  default a row without a label is scored under **each** configured language and keeps its best
+  score (max, never a sum). `"fr"` fixes one language; `"none"` disables stemming for unlabelled rows.
+- Identifiers (anything with a digit, an inner `-_.`, or mixed case such as `ECPHORIA_X`) are never
+  stemmed or prefixed: `PROJ-1234` finds `PROJ-1234`, not `PROJ-12345`.
+- Stems shorter than three characters fall back to the surface form, and prefix expansion needs four,
+  so `art` does not fan out to every word beginning with it.
+- False friends: a stem is compared only with stems from the **same language's** stemmer, so a French
+  `pain` is never stemmed by the English rules. True cognates (`signé`/`signed` share the stem `sign`)
+  can still meet; the exact spelling ranks first.
+- English text keeps working under `multilingual` (`en` is in the default `languages`).
+- Not covered: languages outside `languages`; CJK (the tokenizer has no segmenter); the `default`
+  profile's stage two is unchanged from before (a known English-stemmer mismatch, e.g. "slowly").
+
+**Punctuation at the edge of a word.** In both profiles `.`, `-` and `_` are token characters only
+*inside* a token. `facture.` at the end of a sentence, `(contrat`, `-fin` index as `facture`,
+`contrat`, `fin`; `v1.2.3`, `PROJ-1234`, `a_b` are untouched. The query side and the second stage
+apply the same rule.
+
+**Upgrade note.** The lexical index is advisory. It is kept across a clean restart and rebuilt from the memory store
+after a crash, a layout change or a profile change (see [Memory — vector index](#memory--vector-index)).
+This version changes the index layout (edge punctuation, profile marker), so the **first boot after
+upgrading rebuilds it** (a profile change does the same). The cost scales with the corpus, and
+search answers from the rebuilt index only when it is done. Nothing is lost; no action is needed
+beyond waiting for `/ready`.
+
+#### Multilingual embeddings
+
+The lexical profile does not make the *vector* arm multilingual; the embedding model does. For
+French and English together use a multilingual model such as `multilingual-e5-*`:
+
+```toml
+[embedding]
+provider = "openai_compatible"      # or "ollama" / "local"
+model = "multilingual-e5-small"
+dimension = 384                     # must match the model; changing it means re-embedding
+# query_prefix / document_prefix are derived from an e5 model name: "query: " and "passage: ".
+```
+
+The dimension is fixed in the vector index: after changing model or dimension run
+`POST /api/v1/admin/memory/reembed` (below). In the chart set `config.embedding.model`, `dimension`
+and, for a model the server does not recognise, `queryPrefix` / `documentPrefix`.
+The prefix behaviour is tested against a recording fake server. **No multilingual model was run**
+for this documentation, so no retrieval-quality figure is claimed.
+
+#### Re-embedding
+
+`POST /api/v1/admin/memory/reembed` pages with a keyset cursor: send `{"limit": N}` (default 1000)
+and repeat with the returned `next_cursor` until `complete` is `true`. (The earlier version replayed
+the same head of the table on every call.) `ecphoria memory reembed` loops for you. An invalid cursor
+is a `400 INVALID_CURSOR`.
+
+### Gateway TLS
+
+```toml
+[gateway.tls]
+cert_path = "/etc/ecphoria/tls/tls.crt"
+key_path  = "/etc/ecphoria/tls/tls.key"
+```
+
+- The HTTP port serves TLS 1.2/1.3 (ALPN `h2`, `http/1.1`) with the same rustls stack as PG-wire TLS.
+  Plain http to that port is refused (as is clear-text gRPC on 9432); `/health` and `/ready` are served over https, so probes need
+  `scheme: HTTPS` (the chart does this).
+- Both paths or neither. A missing, unreadable or mismatched pair **refuses to start** rather than
+  fall back to clear text.
+- The cert/key files are polled every 30 s; a renewed pair is picked up without a restart and a broken
+  pair keeps the previous certificate. Graceful shutdown drains for up to 10 s.
+- **gRPC (9432) uses the same certificate and the same reload.** With `gateway.tls` set the gRPC
+  port serves TLS (ALPN `h2` only) from the same files; a renewed pair is picked up for new
+  connections together with the HTTP port, and a plaintext gRPC client is refused (there is no
+  clear-text fallback; a certificate that cannot be loaded refuses to start). Clients must use
+  `https://` / a TLS channel and trust the certificate (name = one of its SANs). Without
+  `gateway.tls`, gRPC stays plaintext h2c as before. The Raft RPC
+  transport shares the HTTP port and so is encrypted, but peer identity is still the shared
+  `cluster.secret`, not a client certificate.
+- **Leader forwarding over TLS:** set `cluster.peer_http` entries to `https://…`. The follower trusts
+  `cluster.peer_http_ca_path` if set, else the node's own `gateway.tls.cert_path` (a certificate
+  that is its own root, with SANs naming every pod, is accepted even though it is a CA). The chart
+  does this when `config.gateway.tls.existingSecret` is set.
+- Chart: `config.gateway.tls.existingSecret` (keys `tls.crt` / `tls.key`, overridable with
+  `certKey` / `keyKey`). The CronJob backup then uses `curl --cacert` on the mounted cert and the
+  ServiceMonitor scrapes over https (`serviceMonitor.tlsInsecureSkipVerify` for a private CA).
+  The chart was not rendered here (no `helm` binary); the CI `helm` job renders it.
 
 ### Query
 
@@ -437,6 +615,7 @@ alert on, a timer has a log line.
 | `cluster.listen` | `ECPHORIA_CLUSTER__LISTEN` | `0.0.0.0:9433` | Raft RPC listen address |
 | `cluster.peers` | `ECPHORIA_CLUSTER__PEERS` | `[]` | Comma-separated peer addresses |
 | `cluster.peer_http` | `ECPHORIA_CLUSTER__PEER_HTTP` | `""` | `id@base-url` of each peer's **HTTP** gateway. With it, a follower forwards a write to the leader and returns its answer, so an ordinary client behind a Service just works. Without it, a follower answers `307` naming the leader by id and **with no `Location`** — which no HTTP client can follow, so (N-1)/N of writes fail unless the client implements leader discovery. The Helm chart sets it |
+| `cluster.peer_http_ca_path` | `ECPHORIA_CLUSTER__PEER_HTTP_CA_PATH` | `""` | PEM bundle trusted when forwarding to an `https://` peer. Empty and gateway TLS on: the node trusts `gateway.tls.cert_path` itself, so ONE self-signed certificate mounted on every pod is enough. Read once at startup (a rotated CA needs a restart; the server certificate itself reloads) |
 
 ## Sharded operations (multi-Raft)
 
@@ -488,7 +667,7 @@ Security controls are summarized here; see [security.md](security.md) and
 - [ ] **Auth**: `gateway.auth_enabled = true` with real credentials (or OIDC); `jwt_secret` ≥32 bytes.
       (Ecphoria refuses to start unauthenticated on a non-loopback bind unless `allow_insecure=true`.)
 - [ ] **Hashed keys**: provide `api_keys` pre-hashed as `sha256:<hex>@tenant:role` (no plaintext at rest).
-- [ ] **TLS**: front REST/gRPC with a TLS-terminating proxy/Ingress. **PG wire (:5432) has no TLS** —
+- [ ] **TLS**: set `gateway.tls` (REST **and** gRPC serve TLS, same certificate) or front them with a TLS-terminating proxy/Ingress. **PG wire (:5432) has no TLS** —
       keep it on loopback / a private subnet (its password is the API key).
 - [ ] **Cluster secret**: set `ECPHORIA_CLUSTER__SECRET` on every node (multi-node).
 - [ ] **Webhooks**: per-source `webhook_secrets` + `webhook_require_signature = true` (fail-closed).

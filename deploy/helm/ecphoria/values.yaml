@@ -63,6 +63,16 @@ config:
       retrievalPool: 0
       decayIntervalSecs: 0      # >0 → the leader forgets decayed memories on this interval
       contradictionReview: false
+      # Written under /data explicitly: a relative path would resolve against the container's cwd,
+      # which a read-only root filesystem refuses.
+      dbPath: /data/memories.duckdb
+    # -- Lexical (BM25) arm. `default` = Porter/English; `multilingual` = accent-folding tokenizer,
+    # per-language Snowball stemming and stop words. Changing it rebuilds the lexical index on the
+    # next boot (the index is advisory; nothing is lost). See docs/deployment.md.
+    lexical:
+      profile: default
+      languages: [fr, en]
+      defaultLanguage: ""     # "" = a row without `doc_lang` is read under every language, best score kept
     # -- What a tenant may write: attribution, and the shape of typed facts. Off by default.
     # See docs/facts.md — start a tenant at `warn`, watch the counter, then switch to `strict`.
     #
@@ -87,6 +97,20 @@ config:
     authEnabled: true
     apiKeys: []
     allowInsecure: false
+    # -- HTTP request deadlines (seconds). Document writes get their own, longer one: a large
+    # batch exceeds 30 s long before it is wrong. A hit answers 504 REQUEST_TIMEOUT; retrying is safe.
+    requestTimeoutSecs: 30
+    documentsTimeoutSecs: 300
+    # -- TLS on the HTTP port (8432). Name a Secret holding the PEM cert and key; both are mounted
+    # at /etc/ecphoria/tls, probes switch to HTTPS and the peer URLs become https://. With no
+    # `cluster.peer_http_ca_path` the nodes trust this same certificate when forwarding to the
+    # leader, so ONE self-signed cert whose SANs cover every pod and Service name is enough.
+    # The gRPC port (9432) serves TLS with the same certificate (and reload): gRPC clients must use
+    # a TLS channel and trust it. The probes are HTTP(S) on 8432 and need no gRPC change.
+    tls:
+      existingSecret: ""
+      certKey: tls.crt
+      keyKey: tls.key
     # -- Optional gateway tuning. Empty / 0 / false means "use the server default" and emits
     #    no env var. See ecphoria.toml for the semantics of each key.
     maxPgConnections: 0                     # PG-wire connection cap (0 = server default, 256)
@@ -134,6 +158,10 @@ config:
     provider: ollama
     model: nomic-embed-text
     dimension: 768
+    # Prefixes some models require (e5: "query: " / "passage: "). Empty = derive from the model name
+    # (e5 and nomic are known). To force none, set ECPHORIA_EMBEDDING__QUERY_PREFIX="" yourself.
+    queryPrefix: ""
+    documentPrefix: ""
     ollamaUrl: "http://ollama:11434"
     # Used by `openai` and `openai_compatible`. Pointing this at a gateway keeps one place where
     # model access is priced and rate-limited.
@@ -284,6 +312,8 @@ serviceMonitor:
   enabled: false
   interval: 15s
   path: /metrics
+  # Only used when config.gateway.tls.existingSecret is set (the scrape then goes over https).
+  tlsInsecureSkipVerify: false
 
 # -- PrometheusRule with alerts (no-leader, embedding failures, replication lag, leader flapping,
 # p99 latency, agent-run failures). Requires the Prometheus Operator CRDs.

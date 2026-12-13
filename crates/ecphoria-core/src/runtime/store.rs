@@ -73,12 +73,10 @@ impl RunStore {
         }
         .map_err(|e| crate::Error::State(format!("open runs db: {e}")))?;
 
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=NORMAL;
-             PRAGMA busy_timeout=5000;",
-        )
-        .map_err(|e| crate::Error::State(format!("runs pragmas: {e}")))?;
+        // In WAL, and patient with a concurrent opener: a store that cannot be opened stops the
+        // start, so losing a race for the file must not be an error.
+        crate::sqlite::open_in_wal(&conn)
+            .map_err(|e| crate::Error::State(format!("runs pragmas: {e}")))?;
 
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS runs (
@@ -301,6 +299,29 @@ impl Default for RunStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Several stores opened at once on a file that does not exist yet: each waits for the
+    /// others instead of failing on `database is locked` (the switch to WAL takes a lock, and the
+    /// wait has to be set before it). A start no longer falls back to an empty store, so an
+    /// open that loses this race would stop the engine.
+    #[test]
+    fn opening_the_same_new_file_from_many_threads_never_fails() {
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("runs.db");
+            let handles: Vec<_> = (0..16)
+                .map(|_| {
+                    let path = path.clone();
+                    std::thread::spawn(move || RunStore::open(&path).map(|_| ()))
+                })
+                .collect();
+            for h in handles {
+                h.join()
+                    .unwrap()
+                    .expect("a concurrent open must wait, not fail");
+            }
+        }
+    }
 
     fn make_run(id: Uuid) -> Run {
         let now = Utc::now();

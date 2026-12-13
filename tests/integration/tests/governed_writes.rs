@@ -15,7 +15,7 @@ use tower::ServiceExt;
 async fn app() -> (axum::Router, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().to_string_lossy().to_string();
-    let mut config = ecphoria_core::CoreConfig::default();
+    let mut config = ecphoria_core::CoreConfig::in_memory();
     config.storage.data_dir = base.clone();
     config.memory.cognition.db_path = format!("{base}/memories.duckdb");
     config.memory.episodic.db_path = format!("{base}/episodic.duckdb");

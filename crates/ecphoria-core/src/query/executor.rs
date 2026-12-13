@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use crate::embedding::EmbeddingProvider;
+use crate::memory::acl::AclView;
 use crate::memory::cognition::MemoryStore;
 use crate::memory::episodic::EpisodicStore;
 use crate::memory::semantic::SemanticStore;
@@ -21,6 +22,8 @@ pub struct QueryExecutor {
     memory: Option<Arc<MemoryStore>>,
     /// When set, SQL queries are scoped to this tenant (row-level isolation).
     tenant: Option<String>,
+    /// What the caller may see of the cognition tables (see [`MemoryStore::query_sql_view`]).
+    view: AclView,
 }
 
 impl QueryExecutor {
@@ -37,7 +40,15 @@ impl QueryExecutor {
             embedding,
             memory: None,
             tenant: None,
+            view: AclView::Bypass,
         }
+    }
+
+    /// Restrict the cognition tables to what `view` permits (default: no restriction, which is
+    /// only right for internal callers).
+    pub fn with_view(mut self, view: AclView) -> Self {
+        self.view = view;
+        self
     }
 
     /// Scope all SQL execution to a single tenant (row-level isolation).
@@ -77,6 +88,8 @@ impl QueryExecutor {
                     Ok(Some(rewritten)) => rewritten,
                     _ => sql,
                 };
+                // Internal tables (the ACL registry) are never queryable, wherever they would route.
+                super::sql_guard::reject_tables(&effective, MemoryStore::SQL_FORBIDDEN_TABLES)?;
                 // Route by which store owns the referenced tables: cognition tables go to the memory
                 // store (a separate DuckDB), everything else to episodic. A query spanning both
                 // stores can't be one statement (distinct databases) — reject it clearly.
@@ -93,7 +106,12 @@ impl QueryExecutor {
                                     .into(),
                             ));
                         }
-                        return mem.query_sql(&effective, self.tenant.as_deref(), max_rows);
+                        return mem.query_sql_view(
+                            &effective,
+                            self.tenant.as_deref(),
+                            max_rows,
+                            &self.view,
+                        );
                     }
                 }
                 // Scope to the tenant if one is set (row-level isolation), else run as-is.

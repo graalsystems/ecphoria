@@ -184,6 +184,29 @@ running twenty services wants.
 A client that serves several tenants sends `X-Ecphoria-Tenant` per request; a tenant-scoped token
 still wins over the header.
 
+## An external knowledge index (documents with permissions)
+
+A second use of the same server: a product that indexes *someone else's* documents (a wiki, a
+drive) and answers questions as a particular end user. It uses the Documents API, not the memory
+routes, and the contract between the two sides is small and generic:
+
+- **Keys.** The indexing side writes with a `writer` key and reads with a `service` key. A `service`
+  key is the only non-admin key that may state *whose* permissions apply
+  (`X-Ecphoria-Principals`, or `principals` in the body), so it is a high-value secret: keep it
+  server-side, never in a browser or an agent's prompt. See [security.md](../security.md#per-document-permissions).
+- **Tenant and project.** One tenant per installation; one `project` per corpus (a space, a
+  drive). `acl` is a list of **opaque principal strings** the caller defines (user and group ids as
+  the source knows them); Ecphoria stores and compares them, it never resolves groups or
+  parses them. `null` means unrestricted and `[]` means nobody; a permission change on
+  unchanged text is `POST /documents/acl`, effective at once, with no re-embedding.
+- **Reading.** `POST /documents/search` and `/documents/read` with the end user's principals.
+  A reader with none sees unrestricted documents only; a document the user may not see is absent
+  from a search and answers a read exactly as a missing one does.
+- **Over MCP**, the same two tools (`search_documents`, `read_document`) under the same rule.
+- **Sizing.** [`benchmarks-kb.md`](../benchmarks-kb.md#scale-and-acls-synthetic-corpus) gives
+  memory, restart time and latency at 200k and 1M sections with 2 000 distinct ACL sets
+  (synthetic data: it sizes the engine, not relevance on a real corpus).
+
 ## Operational notes
 
 | | |

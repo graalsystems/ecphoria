@@ -371,9 +371,20 @@ async fn build_rag_context(
     // Recent episodic events (tenant-scoped).
     const RECENT_EVENTS_SQL: &str =
         "SELECT source, event_type, payload, ts FROM episodic ORDER BY ts DESC LIMIT 5";
+    // The context is pasted into an LLM prompt, so it is built for an anonymous reader: rows
+    // without an ACL only (the proxy has no principals to assert).
+    let anonymous = ecphoria_core::memory::acl::AclView::unrestricted_only();
     let recent_events = match tenant {
-        Some(t) => engine.query_sql_for_tenant(RECENT_EVENTS_SQL, t).await,
-        None => engine.query_sql(RECENT_EVENTS_SQL).await,
+        Some(t) => {
+            engine
+                .query_sql_for_tenant_with_view(RECENT_EVENTS_SQL, t, &anonymous)
+                .await
+        }
+        None => {
+            engine
+                .query_sql_with_view(RECENT_EVENTS_SQL, &anonymous)
+                .await
+        }
     }
     .unwrap_or_default();
     let event_lines: Vec<String> = recent_events
@@ -400,7 +411,17 @@ async fn build_rag_context(
             agent_id: None,
             session_id: None,
         };
-        if let Ok(hits) = engine.memory_search(user_query, &scope, 5).await {
+        if let Ok(hits) = engine
+            .memory_search_with_view(
+                user_query,
+                &scope,
+                5,
+                &ecphoria_core::memory::acl::SearchFilter::default(),
+                None,
+                &anonymous,
+            )
+            .await
+        {
             let lines: Vec<String> = hits
                 .iter()
                 .map(|h| {
@@ -1461,5 +1482,49 @@ mod tests {
         assert_eq!(req.temperature, Some(0.7));
         assert_eq!(req.max_tokens, Some(1000));
         assert_eq!(req.stream, Some(false));
+    }
+
+    /// The proxy pastes retrieved context into a prompt, and it has no principals to assert, so
+    /// the context is built for an anonymous reader: a restricted memory — of the user the chat is
+    /// for, or of anyone — never reaches the prompt. No model is involved: this is the function
+    /// that builds the block both `/v1/chat/completions` and `/v1/messages` send upstream.
+    #[tokio::test]
+    async fn auto_rag_context_never_contains_a_restricted_memory() {
+        use ecphoria_core::memory::cognition::MemoryInput;
+        let mut c = ecphoria_core::CoreConfig::in_memory();
+        c.memory.episodic.db_path = ":memory:".into();
+        c.memory.state.db_path = ":memory:".into();
+        c.memory.cognition.db_path = ":memory:".into();
+        c.runtime.db_path = ":memory:".into();
+        let engine = EcphoriaEngine::new(c).await.unwrap();
+        let scope = MemoryScope {
+            tenant_id: "acme".into(),
+            user_id: Some("u1".into()),
+            agent_id: None,
+            session_id: None,
+        };
+        for (subject, text, acl) in [
+            ("m/open", "RAG-OPEN heron schedule", None),
+            (
+                "m/mine",
+                "RAG-SEALED-A heron schedule",
+                Some(vec!["user:a@x.fr".to_string()]),
+            ),
+            ("m/nobody", "RAG-SEALED-NOBODY heron schedule", Some(vec![])),
+        ] {
+            let mut input = MemoryInput::new(scope.clone(), text).with_subject(subject);
+            if let Some(a) = acl {
+                input = input.with_acl(a);
+            }
+            engine.memory_add(input).await.unwrap();
+        }
+        let ctx = build_rag_context(&engine, Some("acme"), "heron schedule", Some("u1"))
+            .await
+            .expect("the open memory is found");
+        assert!(ctx.contains("RAG-OPEN"), "{ctx}");
+        assert!(
+            !ctx.contains("RAG-SEALED"),
+            "a restricted memory reached the prompt: {ctx}"
+        );
     }
 }

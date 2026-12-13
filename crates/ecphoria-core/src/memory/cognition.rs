@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use uuid::Uuid;
 
+use super::acl::{acl_set_id, normalize_principals, AclRegistry, AclView, DocFacets};
 use super::semantic::SemanticEntry;
 
 /// The scope a memory belongs to. Memories are matched (for dedup, contradiction and
@@ -157,6 +158,17 @@ pub struct Memory {
     /// and what makes cross-project search impossible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// Access-control list: `None` = unrestricted, `Some(list)` = visible only to callers holding
+    /// one of these principals (`Some([])` = visible to nobody). See [`super::acl`].
+    ///
+    /// Persisted as an interned set id (`memories.acl_set`); hydrated from the registry on read.
+    /// `Memory` serialises as a map, so these two trailing fields are wire-compatible with rows
+    /// replicated before they existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acl: Option<Vec<String>>,
+    /// Filterable document facets (source / container / language / modified date).
+    #[serde(default, skip_serializing_if = "DocFacets::is_empty")]
+    pub facets: DocFacets,
 }
 
 fn default_mem_type() -> String {
@@ -184,25 +196,38 @@ impl Memory {
             metadata: serde_json::json!({}),
             mem_type: default_mem_type(),
             project: None,
+            acl: None,
+            facets: DocFacets::default(),
         }
     }
 
     /// Build the vector-index entry for this memory (id-stable so updates re-key cleanly).
+    ///
+    /// The entry carries **neither the text nor a metadata blob**: the index only proposes ids,
+    /// and every candidate is re-read from DuckDB (the source of truth) before it is shown. A
+    /// copy of the content per entry would double the resident text of a document base for
+    /// nothing, and at millions of sections that is gigabytes.
     pub fn to_semantic_entry(&self, embedding: Vec<f32>) -> SemanticEntry {
         SemanticEntry {
             id: self.id,
-            content: self.content.clone(),
+            content: String::new(),
             embedding,
-            metadata: serde_json::json!({
-                "kind": "memory",
-                "tenant_id": self.scope.tenant_id,
-                "user_id": self.scope.user_id,
-                "agent_id": self.scope.agent_id,
-                "session_id": self.scope.session_id,
-                "subject": self.subject,
-            }),
+            metadata: serde_json::Value::Null,
         }
     }
+}
+
+/// One memory as the vector index needs it at boot (no text).
+#[derive(Debug, Clone)]
+pub struct VectorIndexRow {
+    pub id: Uuid,
+    /// Exact-scope partition key.
+    pub scope_key: String,
+    pub attrs: super::semantic::EntryAttrs,
+    /// `updated_at`, microseconds since the epoch.
+    pub updated_micros: i64,
+    /// Present only when the page was read `with_embeddings`.
+    pub embedding: Option<Vec<f32>>,
 }
 
 /// Lifecycle state of a graph edge: `active` until a contradicting edge supersedes it (then the
@@ -265,6 +290,21 @@ fn parse_ts(s: &str) -> DateTime<Utc> {
         .or_else(|_| DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%#z"))
         .map(|dt| dt.with_timezone(&Utc))
         .unwrap_or_else(|_| Utc::now())
+}
+
+/// Counts over the active document sections of a project (see [`MemoryStore::document_stats`]).
+#[derive(Debug, Clone, Default)]
+pub struct DocumentStats {
+    pub documents: usize,
+    pub sections: usize,
+    /// Documents carrying an ACL (including the empty one).
+    pub restricted: usize,
+    /// Documents per `source`, most numerous first (a missing source is `""`).
+    pub by_source: Vec<(String, usize)>,
+    /// Documents per `container`, top 50.
+    pub by_container: Vec<(String, usize)>,
+    /// Latest write to any active section.
+    pub last_ingest_at: Option<DateTime<Utc>>,
 }
 
 /// Build an [`Edge`] from a row selecting exactly:
@@ -373,6 +413,10 @@ pub struct MemoryInput {
     pub valid_from: Option<DateTime<Utc>>,
     /// Project this memory belongs to (see [`Memory::project`]).
     pub project: Option<String>,
+    /// Access-control list (see [`Memory::acl`]); `None` = unrestricted.
+    pub acl: Option<Vec<String>>,
+    /// Document facets (see [`Memory::facets`]).
+    pub facets: DocFacets,
 }
 
 impl MemoryInput {
@@ -388,7 +432,22 @@ impl MemoryInput {
             mem_type: None,
             valid_from: None,
             project: None,
+            acl: None,
+            facets: DocFacets::default(),
         }
+    }
+
+    /// Restrict this memory to callers holding one of `principals` (normalised: sorted,
+    /// de-duplicated). An empty list means visible to nobody.
+    pub fn with_acl(mut self, principals: Vec<String>) -> Self {
+        self.acl = Some(normalize_principals(&principals));
+        self
+    }
+
+    /// Attach filterable document facets.
+    pub fn with_facets(mut self, facets: DocFacets) -> Self {
+        self.facets = facets;
+        self
     }
 
     /// Attribute this memory to a project, so a query can narrow to it (see [`Memory::project`]).
@@ -774,6 +833,12 @@ pub struct MemoryStore {
     /// Tenants for which the per-tenant SQL views already exist (see `query_sql`) — avoids the
     /// catalog write on every scoped read.
     tenant_views_created: dashmap::DashSet<String>,
+    /// Interned ACL sets (mirror of `memory_acl_sets`).
+    acl: AclRegistry,
+    /// Rows written one at a time by [`Self::upsert_raw`] (each its own implicit transaction,
+    /// milliseconds apiece). A bulk path that shows up here is a bulk path that fell off the
+    /// batched write.
+    single_row_writes: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for MemoryStore {
@@ -793,10 +858,13 @@ impl Default for MemoryStore {
 impl MemoryStore {
     const DEFAULT_READ_POOL_SIZE: usize = 4;
 
+    /// Index of the column appended after `SELECT_COLS` when the embedding is loaded too.
+    const EMBEDDING_COL: usize = 24;
+
     const SELECT_COLS: &'static str = "id, tenant_id, user_id, agent_id, session_id, subject, \
          content, importance, valid_from::VARCHAR, valid_to::VARCHAR, state, supersedes, \
          source_event_ids, version, created_at::VARCHAR, updated_at::VARCHAR, metadata::VARCHAR, \
-         mem_type, project";
+         mem_type, project, acl_set, doc_source, doc_container, doc_lang, doc_modified::VARCHAR";
 
     /// Create an in-memory store (testing).
     pub fn new() -> Self {
@@ -829,15 +897,35 @@ impl MemoryStore {
             read_pool.push(Mutex::new(conn));
         }
 
-        Ok(Self {
+        let store = Self {
             write_db: Arc::new(Mutex::new(write_conn)),
             read_pool,
             read_next: AtomicUsize::new(0),
             tenant_views_created: dashmap::DashSet::new(),
-        })
+            acl: AclRegistry::new(),
+            single_row_writes: std::sync::atomic::AtomicU64::new(0),
+        };
+        store.reload_acl_sets()?;
+        Ok(store)
     }
 
     fn init_schema(conn: &Connection) -> crate::Result<()> {
+        Self::init_schema_with(conn, Self::MIGRATIONS)
+    }
+
+    /// Base table + the given migrations. A failed migration is an error: opening a store on a
+    /// half-migrated schema would fail later, per query, far from the cause.
+    fn init_schema_with(
+        conn: &Connection,
+        migrations: &[super::migrations::Migration],
+    ) -> crate::Result<()> {
+        Self::create_base_table(conn)?;
+        super::migrations::run_migrations(conn, "memory_schema_migrations", migrations)?;
+        Self::post_migration_indexes(conn);
+        Ok(())
+    }
+
+    fn create_base_table(conn: &Connection) -> crate::Result<()> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS memories (
                 id               VARCHAR PRIMARY KEY,
@@ -860,13 +948,19 @@ impl MemoryStore {
                 embedding        JSON
             );",
         )
-        .map_err(|e| crate::Error::Storage(format!("failed to create memories table: {e}")))?;
+        .map_err(|e| crate::Error::Storage(format!("failed to create memories table: {e}")))
+    }
 
-        // Versioned migrations (ordered, applied-once, recorded in memory_schema_migrations).
-        let _ = super::migrations::run_migrations(
-            conn,
-            "memory_schema_migrations",
-            &[
+    fn post_migration_indexes(conn: &Connection) {
+        let _ = conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(tenant_id, user_id, agent_id);
+             CREATE INDEX IF NOT EXISTS idx_memories_subject ON memories(subject);
+             CREATE INDEX IF NOT EXISTS idx_memories_state ON memories(state);",
+        );
+    }
+
+    /// Versioned migrations (ordered, applied-once, recorded in `memory_schema_migrations`).
+    const MIGRATIONS: &'static [super::migrations::Migration] = &[
                 super::migrations::Migration {
                     version: 1,
                     // Memory typing (episodic / semantic / procedural).
@@ -961,16 +1055,129 @@ impl MemoryStore {
                             WHERE kind IS NULL AND metadata IS NOT NULL;
                           CREATE INDEX IF NOT EXISTS idx_memories_kind ON memories(tenant_id, kind);",
                 },
-            ],
-        );
+                super::migrations::Migration {
+                    version: 8,
+                    // Access control + document facets.
+                    //
+                    // `acl_set` points at an interned principal list (`memory_acl_sets`); `NULL`
+                    // means unrestricted. The set id is content-addressed (see `memory::acl`), so
+                    // every node derives the same id from the same principals and replication
+                    // never has to agree on a counter. `doc_*` are the filterable facets of a
+                    // document-derived memory.
+                    sql: "ALTER TABLE memories ADD COLUMN IF NOT EXISTS acl_set BIGINT;
+                          ALTER TABLE memories ADD COLUMN IF NOT EXISTS doc_source VARCHAR;
+                          ALTER TABLE memories ADD COLUMN IF NOT EXISTS doc_container VARCHAR;
+                          ALTER TABLE memories ADD COLUMN IF NOT EXISTS doc_lang VARCHAR;
+                          ALTER TABLE memories ADD COLUMN IF NOT EXISTS doc_modified TIMESTAMPTZ;
+                          CREATE TABLE IF NOT EXISTS memory_acl_sets (
+                            tenant_id  VARCHAR NOT NULL,
+                            set_id     BIGINT NOT NULL,
+                            principals JSON NOT NULL,
+                            PRIMARY KEY (tenant_id, set_id)
+                          );
+                          CREATE INDEX IF NOT EXISTS idx_memories_acl ON memories(tenant_id, acl_set);
+                          CREATE INDEX IF NOT EXISTS idx_memories_doc ON memories(tenant_id, doc_source, doc_container);",
+                },
+    ];
 
-        let _ = conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(tenant_id, user_id, agent_id);
-             CREATE INDEX IF NOT EXISTS idx_memories_subject ON memories(subject);
-             CREATE INDEX IF NOT EXISTS idx_memories_state ON memories(state);",
-        );
+    /// (Re)create the cognition views for one tenant (`Some`) or for every tenant (`None`, only
+    /// meaningful with `open_only`), either whole or restricted to rows without an ACL.
+    fn create_views(&self, tenant: Option<&str>, open_only: bool) -> crate::Result<()> {
+        let tenant_pred = |col: &str| match tenant {
+            Some(t) => format!("{col}tenant_id = '{}'", t.replace('\'', "''")),
+            None => "TRUE".to_string(),
+        };
+        let view_name = |table: &str| match (tenant, open_only) {
+            (Some(t), false) => super::episodic::EpisodicStore::tenant_scoped_view_name(table, t),
+            (Some(t), true) => format!(
+                "{}_open",
+                super::episodic::EpisodicStore::tenant_scoped_view_name(table, t)
+            ),
+            (None, _) => format!("{table}__t_open_all"),
+        };
+        let mut batch = String::new();
+        for table in Self::SQL_TABLES {
+            let view = view_name(table);
+            let body = if !open_only {
+                format!("SELECT * FROM {table} WHERE {}", tenant_pred(""))
+            } else {
+                match *table {
+                    "memories" => format!(
+                        "SELECT * FROM memories WHERE {} AND acl_set IS NULL",
+                        tenant_pred("")
+                    ),
+                    "memory_edges" => format!(
+                        "SELECT e.* FROM memory_edges e WHERE {} AND (e.source_memory_id IS NULL \
+                         OR e.source_memory_id IN (SELECT id FROM memories WHERE acl_set IS NULL))",
+                        tenant_pred("e.")
+                    ),
+                    "memory_attachments" => format!(
+                        "SELECT a.* FROM memory_attachments a WHERE {} AND (a.memory_id IS NULL \
+                         OR a.memory_id IN (SELECT id FROM memories WHERE acl_set IS NULL))",
+                        tenant_pred("a.")
+                    ),
+                    // Grants relate users to users; they carry no memory content.
+                    other => format!("SELECT * FROM {other} WHERE {}", tenant_pred("")),
+                }
+            };
+            batch.push_str(&format!("CREATE OR REPLACE VIEW {view} AS {body};"));
+        }
+        self.write_db
+            .lock()
+            .execute_batch(&batch)
+            .map_err(|e| crate::Error::Query(format!("create tenant view: {e}")))
+    }
 
-        Ok(())
+    /// Ids among `ids` whose memory row exists **and** that `view` permits (any state: an
+    /// edge or attachment of a superseded memory is as restricted as the memory was).
+    pub async fn permitted_ids(
+        &self,
+        ids: &[Uuid],
+        view: &AclView,
+    ) -> crate::Result<std::collections::HashSet<Uuid>> {
+        let mut out = std::collections::HashSet::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        for chunk in ids.chunks(512) {
+            let marks = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT id FROM memories WHERE id IN ({marks}){}",
+                view.sql_clause("acl_set")
+            );
+            let db = self.read_conn();
+            let mut stmt = db
+                .prepare(&sql)
+                .map_err(|e| crate::Error::Query(e.to_string()))?;
+            let params: Vec<String> = chunk.iter().map(|i| i.to_string()).collect();
+            let rows = stmt
+                .query_map(duckdb::params_from_iter(params.iter()), |r| {
+                    r.get::<_, String>(0)
+                })
+                .map_err(|e| crate::Error::Query(e.to_string()))?;
+            out.extend(
+                rows.filter_map(|r| r.ok())
+                    .filter_map(|s| Uuid::parse_str(&s).ok()),
+            );
+        }
+        Ok(out)
+    }
+
+    /// Keep the edges `view` permits. An edge is as restricted as the memory it was extracted
+    /// from; an edge with no source memory (linked by hand) is unrestricted; an edge whose source
+    /// memory row no longer exists is hidden (fail closed: its ACL cannot be known).
+    pub async fn filter_edges(&self, view: &AclView, edges: Vec<Edge>) -> crate::Result<Vec<Edge>> {
+        if view.is_bypass() || edges.is_empty() {
+            return Ok(edges);
+        }
+        let sources: Vec<Uuid> = edges.iter().filter_map(|e| e.source_memory_id).collect();
+        let ok = self.permitted_ids(&sources, view).await?;
+        Ok(edges
+            .into_iter()
+            .filter(|e| e.source_memory_id.is_none_or(|m| ok.contains(&m)))
+            .collect())
     }
 
     fn read_conn(&self) -> parking_lot::MutexGuard<'_, Connection> {
@@ -978,7 +1185,9 @@ impl MemoryStore {
         self.read_pool[idx].lock()
     }
 
-    fn parse_memory(row: &duckdb::Row<'_>) -> duckdb::Result<Memory> {
+    /// Parse a `SELECT_COLS` row. The ACL set id is returned beside the memory because turning it
+    /// into principals needs the registry (see [`Self::hydrate`]).
+    fn parse_memory(row: &duckdb::Row<'_>) -> duckdb::Result<(Memory, Option<i64>)> {
         let id_str: String = row.get(0)?;
         let importance: f64 = row.get(7)?;
         let valid_from: String = row.get(8)?;
@@ -991,7 +1200,10 @@ impl MemoryStore {
         let updated_at: String = row.get(15)?;
         let metadata_str: Option<String> = row.get(16).ok().flatten();
 
-        Ok(Memory {
+        // Strict on purpose: a read error here must drop the row, not make it unrestricted.
+        let acl_set: Option<i64> = row.get::<_, Option<i64>>(19)?;
+        let doc_modified: Option<String> = row.get::<_, Option<String>>(23).ok().flatten();
+        let memory = Memory {
             id: Uuid::parse_str(&id_str).unwrap_or_else(|_| Uuid::nil()),
             scope: MemoryScope {
                 tenant_id: row.get::<_, String>(1).unwrap_or_else(|_| "default".into()),
@@ -1023,7 +1235,90 @@ impl MemoryStore {
                 .get::<_, String>(17)
                 .unwrap_or_else(|_| "semantic".to_string()),
             project: row.get::<_, Option<String>>(18).ok().flatten(),
-        })
+            acl: None,
+            facets: DocFacets {
+                source: row.get::<_, Option<String>>(20).ok().flatten(),
+                container: row.get::<_, Option<String>>(21).ok().flatten(),
+                lang: row.get::<_, Option<String>>(22).ok().flatten(),
+                modified_at: doc_modified.as_deref().map(parse_ts),
+            },
+        };
+        Ok((memory, acl_set))
+    }
+
+    /// Fill `memory.acl` from the registry using the row's set id.
+    ///
+    /// A row that names a set the registry does not know (a `memory_acl_sets` row lost to
+    /// corruption or a partial restore) is restricted to **nobody**, never unrestricted: `acl`
+    /// being `None` means "everyone may read", so an unknown set must not hydrate to `None`.
+    fn hydrate(&self, mut memory: Memory, acl_set: Option<i64>) -> Memory {
+        if let Some(id) = acl_set {
+            memory.acl = match self.acl.principals(&memory.scope.tenant_id, id) {
+                Some(p) => Some(p.to_vec()),
+                None => {
+                    tracing::error!(
+                        memory_id = %memory.id,
+                        acl_set = id,
+                        "memory names an unknown ACL set; treating it as visible to nobody"
+                    );
+                    Some(Vec::new())
+                }
+            };
+        }
+        memory
+    }
+
+    /// Persist (if new) and register the ACL set of `m`, returning the id to store in
+    /// `memories.acl_set`. Derived from `Memory.acl` alone, so a follower applying a replicated
+    /// row computes the same id as the leader without having seen the original request.
+    fn intern_acl(&self, db: &Connection, m: &Memory) -> crate::Result<Option<i64>> {
+        let Some(principals) = &m.acl else {
+            return Ok(None);
+        };
+        let normalized = normalize_principals(principals);
+        let id = acl_set_id(&normalized);
+        if !self.acl.contains(&m.scope.tenant_id, id) {
+            let json = serde_json::to_string(&normalized).unwrap_or_else(|_| "[]".into());
+            db.execute(
+                "INSERT INTO memory_acl_sets (tenant_id, set_id, principals) \
+                 VALUES (?, ?, ?::JSON) ON CONFLICT DO NOTHING",
+                duckdb::params![m.scope.tenant_id, id, json],
+            )
+            .map_err(|e| crate::Error::Ingest(format!("persist acl set: {e}")))?;
+            self.acl.register(&m.scope.tenant_id, &normalized);
+        }
+        Ok(Some(id))
+    }
+
+    /// (Re)load the registry from `memory_acl_sets`.
+    fn reload_acl_sets(&self) -> crate::Result<()> {
+        let db = self.write_db.lock();
+        let mut stmt = db
+            .prepare("SELECT tenant_id, principals::VARCHAR FROM memory_acl_sets")
+            .map_err(|e| crate::Error::Storage(format!("load acl sets: {e}")))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| crate::Error::Storage(format!("load acl sets: {e}")))?;
+        self.acl.clear();
+        for r in rows {
+            let (tenant, json) =
+                r.map_err(|e| crate::Error::Storage(format!("load acl sets: {e}")))?;
+            let principals: Vec<String> = serde_json::from_str(&json)
+                .map_err(|e| crate::Error::Storage(format!("corrupt acl set: {e}")))?;
+            self.acl.register(&tenant, &principals);
+        }
+        Ok(())
+    }
+
+    /// The ACL registry (read side: `allowed_sets`, `principals`).
+    pub fn acl_registry(&self) -> &AclRegistry {
+        &self.acl
+    }
+
+    /// Resolve what a caller holding `principals` may see within `tenant`. No principals means
+    /// only unrestricted rows.
+    pub fn acl_view(&self, tenant: &str, principals: &[String]) -> AclView {
+        AclView::Allowed(self.acl.allowed_sets(tenant, principals))
     }
 
     /// Run a scoped SELECT and parse results into memories.
@@ -1040,7 +1335,10 @@ impl MemoryStore {
         let rows = stmt
             .query_map(refs.as_slice(), Self::parse_memory)
             .map_err(|e| crate::Error::Query(e.to_string()))?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows
+            .filter_map(|r| r.ok())
+            .map(|(m, set)| self.hydrate(m, set))
+            .collect())
     }
 
     /// Insert a memory, optionally persisting its embedding for index rebuild.
@@ -1060,14 +1358,16 @@ impl MemoryStore {
         };
         let embedding_json = embedding.map(|e| serde_json::to_string(e).unwrap_or_default());
         let metadata_str = serde_json::to_string(&memory.metadata).unwrap_or_else(|_| "{}".into());
+        let acl_set = self.intern_acl(&db, memory)?;
 
         db.execute(
             "INSERT OR IGNORE INTO memories
              (id, tenant_id, user_id, agent_id, session_id, subject, content, importance,
               valid_from, valid_to, state, supersedes, source_event_ids, version,
-              created_at, updated_at, metadata, mem_type, embedding, project, kind)
+              created_at, updated_at, metadata, mem_type, embedding, project, kind, acl_set, doc_source, doc_container, doc_lang, doc_modified)
              VALUES (?,?,?,?,?,?,?,?, ?::TIMESTAMPTZ,?::TIMESTAMPTZ,?,?,?,?, \
-                     ?::TIMESTAMPTZ,?::TIMESTAMPTZ,?::JSON,?,?::JSON,?,?)",
+                     ?::TIMESTAMPTZ,?::TIMESTAMPTZ,?::JSON,?,?::JSON,?,?, \
+                     ?,?,?,?,?::TIMESTAMPTZ)",
             duckdb::params![
                 memory.id.to_string(),
                 memory.scope.tenant_id,
@@ -1090,6 +1390,11 @@ impl MemoryStore {
                 embedding_json,
                 memory.project,
                 fact_kind_of(memory),
+                acl_set,
+                memory.facets.source.clone(),
+                memory.facets.container.clone(),
+                memory.facets.lang.clone(),
+                memory.facets.modified_at.map(|t| t.to_rfc3339()),
             ],
         )
         .map_err(|e| crate::Error::Ingest(format!("insert memory: {e}")))?;
@@ -1105,6 +1410,8 @@ impl MemoryStore {
         memory: &Memory,
         embedding: Option<&[f32]>,
     ) -> crate::Result<()> {
+        self.single_row_writes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let db = self.write_db.lock();
         let source_ids = if memory.source_event_ids.is_empty() {
             None
@@ -1120,13 +1427,15 @@ impl MemoryStore {
         };
         let embedding_json = embedding.map(|e| serde_json::to_string(e).unwrap_or_default());
         let metadata_str = serde_json::to_string(&memory.metadata).unwrap_or_else(|_| "{}".into());
+        let acl_set = self.intern_acl(&db, memory)?;
         db.execute(
             "INSERT OR REPLACE INTO memories
              (id, tenant_id, user_id, agent_id, session_id, subject, content, importance,
               valid_from, valid_to, state, supersedes, source_event_ids, version,
-              created_at, updated_at, metadata, mem_type, embedding, project, kind)
+              created_at, updated_at, metadata, mem_type, embedding, project, kind, acl_set, doc_source, doc_container, doc_lang, doc_modified)
              VALUES (?,?,?,?,?,?,?,?, ?::TIMESTAMPTZ,?::TIMESTAMPTZ,?,?,?,?, \
-                     ?::TIMESTAMPTZ,?::TIMESTAMPTZ,?::JSON,?,?::JSON,?,?)",
+                     ?::TIMESTAMPTZ,?::TIMESTAMPTZ,?::JSON,?,?::JSON,?,?, \
+                     ?,?,?,?,?::TIMESTAMPTZ)",
             duckdb::params![
                 memory.id.to_string(),
                 memory.scope.tenant_id,
@@ -1149,10 +1458,21 @@ impl MemoryStore {
                 embedding_json,
                 memory.project,
                 fact_kind_of(memory),
+                acl_set,
+                memory.facets.source.clone(),
+                memory.facets.container.clone(),
+                memory.facets.lang.clone(),
+                memory.facets.modified_at.map(|t| t.to_rfc3339()),
             ],
         )
         .map_err(|e| crate::Error::Ingest(format!("upsert memory: {e}")))?;
         Ok(())
+    }
+
+    /// How many rows [`Self::upsert_raw`] has written, one at a time, since this store opened.
+    pub fn single_row_writes(&self) -> u64 {
+        self.single_row_writes
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Insert-or-replace many memory rows in **one** transaction.
@@ -1194,9 +1514,10 @@ impl MemoryStore {
                     "INSERT OR REPLACE INTO memories
                      (id, tenant_id, user_id, agent_id, session_id, subject, content, importance,
                       valid_from, valid_to, state, supersedes, source_event_ids, version,
-                      created_at, updated_at, metadata, mem_type, embedding, project, kind)
+                      created_at, updated_at, metadata, mem_type, embedding, project, kind, acl_set, doc_source, doc_container, doc_lang, doc_modified)
                      VALUES (?,?,?,?,?,?,?,?, ?::TIMESTAMPTZ,?::TIMESTAMPTZ,?,?,?,?, \
-                             ?::TIMESTAMPTZ,?::TIMESTAMPTZ,?::JSON,?,?::JSON,?,?)",
+                             ?::TIMESTAMPTZ,?::TIMESTAMPTZ,?::JSON,?,?::JSON,?,?, \
+                     ?,?,?,?,?::TIMESTAMPTZ)",
                 )
                 .map_err(|e| crate::Error::Ingest(format!("prepare error: {e}")))?;
             for row in rows {
@@ -1219,6 +1540,7 @@ impl MemoryStore {
                     .map(|e| serde_json::to_string(e).unwrap_or_default());
                 let metadata_str =
                     serde_json::to_string(&memory.metadata).unwrap_or_else(|_| "{}".into());
+                let acl_set = self.intern_acl(&db, memory)?;
                 stmt.execute(duckdb::params![
                     memory.id.to_string(),
                     memory.scope.tenant_id,
@@ -1241,6 +1563,11 @@ impl MemoryStore {
                     embedding_json,
                     memory.project,
                     fact_kind_of(memory),
+                    acl_set,
+                    memory.facets.source.clone(),
+                    memory.facets.container.clone(),
+                    memory.facets.lang.clone(),
+                    memory.facets.modified_at.map(|t| t.to_rfc3339()),
                 ])
                 .map_err(|e| crate::Error::Ingest(format!("insert memory: {e}")))?;
             }
@@ -1257,6 +1584,134 @@ impl MemoryStore {
                 Err(e)
             }
         }
+    }
+
+    /// The stored embedding of each row whose id exists **with the same content**.
+    ///
+    /// An in-place update (a new ACL or facets on unchanged text) travels as a row without a
+    /// vector, because shipping the vector through the Raft log for a permissions change would
+    /// make an ACL refresh as heavy as a re-ingest. `INSERT OR REPLACE` would then null the stored
+    /// embedding, so the apply path asks for it here and carries it forward. Content is compared
+    /// so that a row whose text changed never inherits the vector of the old text.
+    pub async fn embeddings_for_same_content(
+        &self,
+        rows: &[&Memory],
+    ) -> crate::Result<std::collections::HashMap<Uuid, Vec<f32>>> {
+        const BATCH: usize = 256;
+        let mut found = std::collections::HashMap::new();
+        for chunk in rows.chunks(BATCH) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT id, content, embedding::VARCHAR FROM memories \
+                 WHERE id IN ({placeholders}) AND embedding IS NOT NULL"
+            );
+            let db = self.read_conn();
+            let mut stmt = db
+                .prepare(&sql)
+                .map_err(|e| crate::Error::Query(e.to_string()))?;
+            let boxed: Vec<Box<dyn duckdb::ToSql>> = chunk
+                .iter()
+                .map(|m| Box::new(m.id.to_string()) as Box<dyn duckdb::ToSql>)
+                .collect();
+            let refs: Vec<&dyn duckdb::ToSql> = boxed.iter().map(|b| b.as_ref()).collect();
+            let got = stmt
+                .query_map(refs.as_slice(), |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                })
+                .map_err(|e| crate::Error::Query(e.to_string()))?;
+            for (id, content, emb) in got.filter_map(|r| r.ok()) {
+                let Ok(id) = Uuid::parse_str(&id) else {
+                    continue;
+                };
+                let same = chunk.iter().any(|m| m.id == id && m.content == content);
+                if !same {
+                    continue;
+                }
+                if let Some(v) = emb
+                    .and_then(|s| serde_json::from_str::<Vec<f32>>(&s).ok())
+                    .filter(|v| !v.is_empty())
+                {
+                    found.insert(id, v);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Counts over the active document sections of one project (`mem_type = 'chunk'`), for
+    /// `GET /documents/stats`. A document is the part of a subject before the first `#`.
+    ///
+    /// Only the rows `view` permits are counted: a caller who may not see a restricted document
+    /// learns neither that it exists nor the name of a source or container that holds only
+    /// restricted documents. This is an aggregate scan, not a key lookup, so the ACL goes into
+    /// the SQL (the exclusion applied to `get_active_by_ids` is about point reads).
+    pub async fn document_stats(
+        &self,
+        scope: &MemoryScope,
+        project: &str,
+        view: &AclView,
+    ) -> crate::Result<DocumentStats> {
+        let (where_sql, mut params) = scope.where_clause();
+        params.push(project.to_string());
+        let base = format!(
+            "FROM memories WHERE {where_sql} AND project = ? AND mem_type = 'chunk' \
+             AND state = 'active'{}",
+            view.sql_clause("acl_set")
+        );
+        let doc = "split_part(subject, '#', 1)";
+        let db = self.read_conn();
+        let boxed = |ps: &[String]| -> Vec<Box<dyn duckdb::ToSql>> {
+            ps.iter()
+                .map(|p| Box::new(p.clone()) as Box<dyn duckdb::ToSql>)
+                .collect()
+        };
+        let err = |e: duckdb::Error| crate::Error::Query(e.to_string());
+        let b = boxed(&params);
+        let refs: Vec<&dyn duckdb::ToSql> = b.iter().map(|x| x.as_ref()).collect();
+
+        let mut out = DocumentStats::default();
+        let sql = format!(
+            "SELECT COUNT(DISTINCT {doc}), COUNT(*), \
+             COUNT(DISTINCT CASE WHEN acl_set IS NOT NULL THEN {doc} END), \
+             max(updated_at)::VARCHAR {base}"
+        );
+        let (docs, sections, restricted, last): (i64, i64, i64, Option<String>) = db
+            .query_row(&sql, refs.as_slice(), |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .map_err(err)?;
+        out.documents = docs as usize;
+        out.sections = sections as usize;
+        out.restricted = restricted as usize;
+        out.last_ingest_at = last.as_deref().map(parse_ts);
+        for (col, target) in [("doc_source", 0usize), ("doc_container", 1usize)] {
+            let sql = format!(
+                "SELECT COALESCE({col}, ''), COUNT(DISTINCT {doc}) AS n {base} \
+                 GROUP BY 1 ORDER BY n DESC, 1 ASC LIMIT 50"
+            );
+            let mut stmt = db.prepare(&sql).map_err(err)?;
+            let rows = stmt
+                .query_map(refs.as_slice(), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })
+                .map_err(err)?;
+            let map: Vec<(String, usize)> = rows
+                .filter_map(|r| r.ok())
+                .map(|(k, n)| (k, n as usize))
+                .collect();
+            if target == 0 {
+                out.by_source = map;
+            } else {
+                out.by_container = map;
+            }
+        }
+        Ok(out)
     }
 
     /// Which of these rows' ids are already stored. One query per 512 ids, not per row.
@@ -1329,6 +1784,11 @@ impl MemoryStore {
                         "embedding",
                         "project",
                         "kind",
+                        "acl_set",
+                        "doc_source",
+                        "doc_container",
+                        "doc_lang",
+                        "doc_modified",
                     ],
                 )
                 .map_err(|e| crate::Error::Ingest(format!("memories appender: {e}")))?;
@@ -1345,6 +1805,7 @@ impl MemoryStore {
                             .join(","),
                     )
                 };
+                let acl_set = self.intern_acl(&db, m)?;
                 appender
                     .append_row(duckdb::params![
                         m.id.to_string(),
@@ -1370,6 +1831,11 @@ impl MemoryStore {
                             .map(|e| serde_json::to_string(e).unwrap_or_default()),
                         m.project.clone(),
                         fact_kind_of(m),
+                        acl_set,
+                        m.facets.source.clone(),
+                        m.facets.container.clone(),
+                        m.facets.lang.clone(),
+                        ts_opt(m.facets.modified_at),
                     ])
                     .map_err(|e| crate::Error::Ingest(format!("append memory: {e}")))?;
             }
@@ -1439,15 +1905,29 @@ impl MemoryStore {
         scope: &MemoryScope,
         limit: usize,
     ) -> crate::Result<Vec<Memory>> {
+        self.list_pending_view(scope, limit, &AclView::Bypass).await
+    }
+
+    /// [`Self::list_pending`] restricted to the rows `view` permits.
+    pub async fn list_pending_view(
+        &self,
+        scope: &MemoryScope,
+        limit: usize,
+        view: &AclView,
+    ) -> crate::Result<Vec<Memory>> {
         let (where_sql, params) = scope.where_clause();
         let sql = format!(
-            "SELECT {} FROM memories WHERE {} AND state = 'pending' \
+            "SELECT {} FROM memories WHERE {} AND state = 'pending'{} \
              ORDER BY created_at ASC LIMIT {}",
             Self::SELECT_COLS,
             where_sql,
+            view.sql_clause("acl_set"),
             limit.clamp(1, 10_000)
         );
-        self.query_memories(&sql, &params)
+        Ok(Self::only_permitted(
+            view,
+            self.query_memories(&sql, &params)?,
+        ))
     }
 
     /// Active memories in a scope, most important / most recent first.
@@ -1456,15 +1936,41 @@ impl MemoryStore {
         scope: &MemoryScope,
         limit: usize,
     ) -> crate::Result<Vec<Memory>> {
+        self.list_active_view(scope, limit, &AclView::Bypass).await
+    }
+
+    /// [`Self::list_active`] restricted to the rows `view` permits. The ACL is part of the SQL, so
+    /// the `LIMIT` counts permitted rows only; the result is re-checked in Rust as well.
+    pub async fn list_active_view(
+        &self,
+        scope: &MemoryScope,
+        limit: usize,
+        view: &AclView,
+    ) -> crate::Result<Vec<Memory>> {
         let (where_sql, params) = scope.where_clause();
         let sql = format!(
-            "SELECT {} FROM memories WHERE {} AND state = 'active' \
+            "SELECT {} FROM memories WHERE {} AND state = 'active'{} \
              ORDER BY importance DESC, valid_from DESC LIMIT {}",
             Self::SELECT_COLS,
             where_sql,
+            view.sql_clause("acl_set"),
             limit.clamp(1, 10_000)
         );
-        self.query_memories(&sql, &params)
+        Ok(Self::only_permitted(
+            view,
+            self.query_memories(&sql, &params)?,
+        ))
+    }
+
+    /// Drop the memories `view` does not permit (defence in depth after an SQL-side filter, and
+    /// the whole filter for reads that cannot push it down).
+    pub fn only_permitted(view: &AclView, mems: Vec<Memory>) -> Vec<Memory> {
+        if view.is_bypass() {
+            return mems;
+        }
+        mems.into_iter()
+            .filter(|m| view.permits_acl(m.acl.as_deref()))
+            .collect()
     }
 
     /// Every active memory in `scope` belonging to document `doc_path` — the document's own
@@ -1479,21 +1985,60 @@ impl MemoryStore {
     ) -> crate::Result<Vec<Memory>> {
         let (where_sql, mut params) = scope.where_clause();
         let path = normalize_subject(doc_path);
-        // `LIKE` metacharacters in a file path would silently widen the match, so escape them and
-        // bind the pattern rather than interpolating it.
-        let escaped = path
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
+        // The sections of a document are the subjects `path#...`: the half-open range
+        // `[path#, path$)` (`$` is the character after `#`). A range on the indexed `subject`
+        // column can be served by the index; the `LIKE 'path#%' ESCAPE` it replaces was read as a
+        // scan of the whole scope, so the cost of ingesting one document grew with the corpus.
+        // Also exact on `%`, `_` and `\` in a path, with nothing to escape.
         let sql = format!(
             "SELECT {} FROM memories WHERE {} AND state = 'active' \
-             AND (subject = ? OR subject LIKE ? ESCAPE '\\') ORDER BY subject",
+             AND (subject = ? OR (subject >= ? AND subject < ?)) ORDER BY subject",
             Self::SELECT_COLS,
             where_sql
         );
-        params.push(path);
-        params.push(format!("{escaped}#%"));
+        params.push(path.clone());
+        params.push(format!("{path}#"));
+        params.push(format!("{path}$"));
         self.query_memories(&sql, &params)
+    }
+
+    /// The active rows of **many documents at once**, grouped by normalized document path.
+    ///
+    /// One statement per 1 000 paths instead of one per document (and one per section for the
+    /// contradiction lookup that follows): DuckDB answers an equality on `subject` with a scan
+    /// here, so each statement costs a pass over the table plus a fixed ~3 ms, and a loader sending
+    /// 250 documents of 10 sections paid for 2 750 of them. Rows are those whose subject is
+    /// `path` or `path#...`, newest valid-time first within a path.
+    pub async fn find_active_by_documents(
+        &self,
+        scope: &MemoryScope,
+        paths: &[String],
+    ) -> crate::Result<std::collections::HashMap<String, Vec<Memory>>> {
+        let mut out: std::collections::HashMap<String, Vec<Memory>> =
+            std::collections::HashMap::new();
+        for chunk in paths.chunks(1000) {
+            let (where_sql, mut params) = scope.where_clause();
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT {} FROM memories WHERE {} AND state = 'active' \
+                 AND split_part(subject, '#', 1) IN ({placeholders}) \
+                 ORDER BY valid_from DESC",
+                Self::SELECT_COLS,
+                where_sql
+            );
+            params.extend(chunk.iter().map(|p| normalize_subject(p)));
+            for m in self.query_memories(&sql, &params)? {
+                let path = m
+                    .subject
+                    .as_deref()
+                    .map(|s| s.split('#').next().unwrap_or(s).to_string())
+                    .unwrap_or_default();
+                out.entry(path).or_default().push(m);
+            }
+        }
+        Ok(out)
     }
 
     /// Active document chunks belonging to one project — the candidate set for a prune.
@@ -1526,72 +2071,265 @@ impl MemoryStore {
         &self,
         ids: &[Uuid],
         scope: &MemoryScope,
+        view: &AclView,
     ) -> crate::Result<Vec<Memory>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        const BATCH: usize = 512;
+        const BATCH: usize = 4096;
         let (where_sql, scope_params) = scope.where_clause();
         let mut found: std::collections::HashMap<Uuid, Memory> = std::collections::HashMap::new();
+        // The wanted ids travel as **one** parameter and are joined to the table, and the ACL is
+        // **not** part of the statement. Both are measured choices (`docs/benchmarks-kb.md`):
+        // with `AND (acl_set IS NULL OR acl_set IN (<the caller's sets>))` in the text, DuckDB
+        // stopped using the key for the lookup and evaluated the list on every row of the table,
+        // so re-reading six candidates took 300 ms for a caller holding a thousand sets, against
+        // 2 ms without it; and `id IN (?, ?, …)` took twice the time of the join at 512 ids. The
+        // permission check loses nothing: every row read is checked just below, against the ACL
+        // the row itself carries.
+        let sql = format!(
+            "SELECT {} FROM memories \
+             JOIN (SELECT unnest(string_split(?, ',')) AS wanted_id) AS wanted \
+               ON memories.id = wanted.wanted_id \
+             WHERE {} AND state = 'active'",
+            Self::SELECT_COLS,
+            where_sql,
+        );
         for chunk in ids.chunks(BATCH) {
-            let placeholders = std::iter::repeat_n("?", chunk.len())
+            // Ids are `Uuid`s formatted by us (hex and dashes), never caller text.
+            let wanted = chunk
+                .iter()
+                .map(Uuid::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
-            let sql = format!(
-                "SELECT {} FROM memories WHERE {} AND state = 'active' AND id IN ({})",
-                Self::SELECT_COLS,
-                where_sql,
-                placeholders
-            );
-            let mut params = scope_params.clone();
-            params.extend(chunk.iter().map(|id| id.to_string()));
-            for m in self.query_memories(&sql, &params)? {
+            let mut params = vec![wanted];
+            params.extend(scope_params.iter().cloned());
+            // The index proposed these ids, the store disposes: re-checked here whatever the index
+            // believed about the row's ACL.
+            for m in Self::only_permitted(view, self.query_memories(&sql, &params)?) {
                 found.insert(m.id, m);
             }
         }
         Ok(ids.iter().filter_map(|id| found.remove(id)).collect())
     }
 
-    /// Page through the active corpus returning only what the lexical index needs
-    /// (`id`, scope, `subject`, `content`) — used to rebuild the index on boot / on reindex.
+    /// One keyset page of the active corpus, narrow: only what the lexical index needs (id,
+    /// scope, project, subject, content, ACL set and facets). Used to rebuild the index on boot /
+    /// on reindex.
     ///
-    /// Ordered by `id` (unique and stable) so paging can't skip or repeat a row, and deliberately
-    /// narrow so rebuilding a large corpus doesn't materialize whole `Memory` rows.
-    pub async fn lexical_page(
+    /// `WHERE id > after ORDER BY id LIMIT n`: `id` is the primary key, so the page is an index
+    /// range read whose cost does not grow with how far into the corpus it is (an `OFFSET` walks
+    /// and discards every earlier row, which is quadratic over a rebuild), and a row written
+    /// while paging can neither shift nor repeat a page. Returns the page and the last id read
+    /// (the next call's `after`; `None` when the page is empty).
+    pub async fn lexical_page_after(
         &self,
-        offset: usize,
+        after: Option<&str>,
         limit: usize,
-    ) -> crate::Result<Vec<(Uuid, MemoryScope, Option<String>, Option<String>, String)>> {
+    ) -> crate::Result<(Vec<super::lexical::LexicalEntry>, Option<String>)> {
         let db = self.read_conn();
-        let sql = "SELECT id, tenant_id, user_id, agent_id, session_id, subject, content, project \
-                   FROM memories WHERE state = 'active' ORDER BY id LIMIT ? OFFSET ?";
+        let sql =
+            "SELECT id, tenant_id, user_id, agent_id, session_id, subject, content, project, \
+                   acl_set, doc_source, doc_container, doc_lang, doc_modified::VARCHAR \
+                   FROM memories WHERE state = 'active' AND id > ? ORDER BY id LIMIT ?";
         let mut stmt = db
             .prepare(sql)
             .map_err(|e| crate::Error::Query(e.to_string()))?;
         let rows = stmt
-            .query_map([limit as i64, offset as i64], |row| {
+            .query_map(duckdb::params![after.unwrap_or(""), limit as i64], |row| {
+                let id: String = row.get(0)?;
+                let scope = MemoryScope {
+                    tenant_id: row.get::<_, String>(1)?,
+                    user_id: row.get::<_, Option<String>>(2)?,
+                    agent_id: row.get::<_, Option<String>>(3)?,
+                    session_id: row.get::<_, Option<String>>(4)?,
+                };
+                // Strict: a row whose ACL column cannot be read must not be indexed as open.
+                let acl_set: Option<i64> = row.get::<_, Option<i64>>(8)?;
+                let modified: Option<String> = row.get::<_, Option<String>>(12)?;
                 Ok((
-                    row.get::<_, String>(0)?,
-                    MemoryScope {
-                        tenant_id: row.get::<_, String>(1)?,
-                        user_id: row.get::<_, Option<String>>(2)?,
-                        agent_id: row.get::<_, Option<String>>(3)?,
-                        session_id: row.get::<_, Option<String>>(4)?,
-                    },
+                    id,
+                    scope,
                     row.get::<_, Option<String>>(7)?,
                     row.get::<_, Option<String>>(5)?,
                     row.get::<_, String>(6)?,
+                    acl_set,
+                    DocFacets {
+                        source: row.get::<_, Option<String>>(9)?,
+                        container: row.get::<_, Option<String>>(10)?,
+                        lang: row.get::<_, Option<String>>(11)?,
+                        modified_at: modified.as_deref().map(parse_ts),
+                    },
                 ))
             })
             .map_err(|e| crate::Error::Query(e.to_string()))?;
-        Ok(rows
-            .filter_map(|r| r.ok())
-            .filter_map(|(id, scope, project, subject, content)| {
-                Uuid::parse_str(&id)
-                    .ok()
-                    .map(|id| (id, scope, project, subject, content))
+        let mut last = None;
+        let mut out = Vec::new();
+        for r in rows {
+            let (id, scope, project, subject, content, acl_set, facets) =
+                r.map_err(|e| crate::Error::Query(format!("lexical page: {e}")))?;
+            last = Some(id.clone());
+            if let Ok(id) = Uuid::parse_str(&id) {
+                out.push(super::lexical::LexicalEntry {
+                    id,
+                    scope_key: scope_partition_key(&scope),
+                    project,
+                    subject,
+                    content,
+                    acl_set,
+                    facets,
+                });
+            }
+        }
+        Ok((out, last))
+    }
+
+    /// One keyset page of the memories that belong in the vector index, **without** their text:
+    /// id, exact scope, the filter attributes and `updated_at`. With `with_embeddings` the stored
+    /// embedding is read too (a from-scratch rebuild needs every one; a reconcile of a loaded
+    /// index only the few that changed).
+    pub async fn vector_index_page(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+        with_embeddings: bool,
+    ) -> crate::Result<(Vec<VectorIndexRow>, Option<String>)> {
+        let db = self.read_conn();
+        let sql = format!(
+            "SELECT id, tenant_id, user_id, agent_id, session_id, project, subject, acl_set, \
+                    doc_source, doc_container, doc_lang, epoch_us(doc_modified), \
+                    epoch_us(updated_at){} \
+             FROM memories WHERE state = 'active' AND embedding IS NOT NULL AND id > ? \
+             ORDER BY id LIMIT ?",
+            if with_embeddings {
+                ", embedding::VARCHAR"
+            } else {
+                ""
+            }
+        );
+        let mut stmt = db
+            .prepare(&sql)
+            .map_err(|e| crate::Error::Query(e.to_string()))?;
+        let rows = stmt
+            .query_map(duckdb::params![after.unwrap_or(""), limit as i64], |row| {
+                let id: String = row.get(0)?;
+                let scope = MemoryScope {
+                    tenant_id: row.get::<_, String>(1)?,
+                    user_id: row.get::<_, Option<String>>(2)?,
+                    agent_id: row.get::<_, Option<String>>(3)?,
+                    session_id: row.get::<_, Option<String>>(4)?,
+                };
+                let subject: Option<String> = row.get(6)?;
+                let attrs = super::semantic::EntryAttrs {
+                    acl_set: row.get::<_, Option<i64>>(7)?,
+                    project: row.get::<_, Option<String>>(5)?.as_deref().map(Arc::from),
+                    source: row.get::<_, Option<String>>(8)?.as_deref().map(Arc::from),
+                    container: row.get::<_, Option<String>>(9)?.as_deref().map(Arc::from),
+                    lang: row.get::<_, Option<String>>(10)?.as_deref().map(Arc::from),
+                    modified_micros: row.get::<_, Option<i64>>(11)?,
+                    path: subject
+                        .as_deref()
+                        .map(|s| Arc::from(s.split('#').next().unwrap_or(s))),
+                };
+                let updated_micros: i64 = row.get(12)?;
+                let embedding = if with_embeddings {
+                    let raw: String = row.get(13)?;
+                    serde_json::from_str::<Vec<f32>>(&raw)
+                        .ok()
+                        .filter(|e| !e.is_empty())
+                } else {
+                    None
+                };
+                Ok((id, scope, attrs, updated_micros, embedding))
             })
-            .collect())
+            .map_err(|e| crate::Error::Query(e.to_string()))?;
+        let mut last = None;
+        let mut out = Vec::new();
+        for r in rows {
+            let (id, scope, attrs, updated_micros, embedding) =
+                r.map_err(|e| crate::Error::Query(format!("vector index page: {e}")))?;
+            last = Some(id.clone());
+            if let Ok(id) = Uuid::parse_str(&id) {
+                out.push(VectorIndexRow {
+                    id,
+                    scope_key: scope_partition_key(&scope),
+                    attrs,
+                    updated_micros,
+                    embedding,
+                });
+            }
+        }
+        Ok((out, last))
+    }
+
+    /// Stored embeddings of active memories, by id (those without one are absent from the map).
+    pub async fn embeddings_by_ids(
+        &self,
+        ids: &[Uuid],
+    ) -> crate::Result<std::collections::HashMap<Uuid, Vec<f32>>> {
+        let mut out = std::collections::HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(512) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT id, embedding::VARCHAR FROM memories \
+                 WHERE state = 'active' AND embedding IS NOT NULL AND id IN ({placeholders})"
+            );
+            let params: Vec<String> = chunk.iter().map(|i| i.to_string()).collect();
+            let db = self.read_conn();
+            let mut stmt = db
+                .prepare(&sql)
+                .map_err(|e| crate::Error::Query(e.to_string()))?;
+            let rows = stmt
+                .query_map(duckdb::params_from_iter(params.iter()), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| crate::Error::Query(e.to_string()))?;
+            for r in rows {
+                let (id, raw) = r.map_err(|e| crate::Error::Query(e.to_string()))?;
+                if let (Ok(id), Ok(v)) =
+                    (Uuid::parse_str(&id), serde_json::from_str::<Vec<f32>>(&raw))
+                {
+                    if !v.is_empty() {
+                        out.insert(id, v);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Newest `updated_at` in the table, as microseconds since the epoch (0 when empty): the
+    /// watermark a saved vector index records.
+    pub async fn max_updated_micros(&self) -> crate::Result<i64> {
+        let db = self.read_conn();
+        db.query_row(
+            "SELECT coalesce(max(epoch_us(updated_at)), 0) FROM memories",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map_err(|e| crate::Error::Query(e.to_string()))
+    }
+
+    /// A fingerprint of what the lexical index is built from: how many active rows, the newest
+    /// `updated_at`, and an order-independent hash over each row's id, version, scope, subject,
+    /// project, ACL set and facets. The lexical index is current iff the fingerprint recorded
+    /// when it was last known complete equals this one (one columnar pass: no text is read).
+    pub async fn lexical_fingerprint(&self) -> crate::Result<String> {
+        let db = self.read_conn();
+        db.query_row(
+            "SELECT count(*)::VARCHAR || ':' || coalesce(max(epoch_us(updated_at)), 0)::VARCHAR \
+                    || ':' || coalesce(sum(hash(id, version, tenant_id, coalesce(user_id, ''), \
+                    coalesce(agent_id, ''), coalesce(session_id, ''), coalesce(subject, ''), \
+                    coalesce(project, ''), coalesce(acl_set, 0), coalesce(doc_source, ''), \
+                    coalesce(doc_container, ''), coalesce(doc_lang, ''), \
+                    coalesce(epoch_us(doc_modified), 0), length(content)))::HUGEINT, 0)::VARCHAR \
+             FROM memories WHERE state = 'active'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .map_err(|e| crate::Error::Query(e.to_string()))
     }
 
     /// Active memories for a scope with optional conjunctive filters + offset pagination. Stable
@@ -1607,11 +2345,25 @@ impl MemoryStore {
         offset: usize,
         filter: &MemoryFilter,
     ) -> crate::Result<Vec<Memory>> {
+        self.list_paged_view(scope, limit, offset, filter, &AclView::Bypass)
+            .await
+    }
+
+    /// [`Self::list_paged`] restricted to the rows `view` permits (in SQL, so pages stay full).
+    pub async fn list_paged_view(
+        &self,
+        scope: &MemoryScope,
+        limit: usize,
+        offset: usize,
+        filter: &MemoryFilter,
+        view: &AclView,
+    ) -> crate::Result<Vec<Memory>> {
         let (where_sql, mut params) = scope.where_clause();
         let mut sql = format!(
-            "SELECT {} FROM memories WHERE {} AND state = 'active'",
+            "SELECT {} FROM memories WHERE {} AND state = 'active'{}",
             Self::SELECT_COLS,
             where_sql,
+            view.sql_clause("acl_set"),
         );
         // Order matters: every `?` pushed below must line up positionally with `params`. Inlined
         // (numeric/date) clauses consume no parameter, so they don't affect that alignment.
@@ -1646,7 +2398,10 @@ impl MemoryStore {
             limit.clamp(1, 10_000),
             offset.min(10_000_000),
         ));
-        self.query_memories(&sql, &params)
+        Ok(Self::only_permitted(
+            view,
+            self.query_memories(&sql, &params)?,
+        ))
     }
 
     /// All active memories for a tenant (across every user/agent/session scope) — used for
@@ -1669,42 +2424,80 @@ impl MemoryStore {
         "memory_attachments",
     ];
 
+    /// Tables of the cognition database that SQL must never reach, whatever the caller: the ACL
+    /// registry (principal lists are e-mail addresses, across tenants) and the migration ledger.
+    pub(crate) const SQL_FORBIDDEN_TABLES: &'static [&'static str] =
+        &["memory_acl_sets", "memory_schema_migrations"];
+
     /// Execute a **read-only** SQL query against the cognition tables (`memories`, `memory_edges`,
     /// `memory_grants`, `memory_attachments`) — the path that makes `SELECT … FROM memories` (incl.
     /// bi-temporal `valid_from`/`valid_to`) work over REST/PG-wire/gRPC/MCP. SELECT-only (writes and
     /// filesystem/network functions rejected). When `tenant` is `Some`, every cognition table is
     /// rewritten to a per-tenant view so a tenant only ever reads its own rows (fails closed).
+    ///
+    /// This is the **unfiltered** form ([`AclView::Bypass`]); a caller-facing path uses
+    /// [`Self::query_sql_view`].
     pub fn query_sql(
         &self,
         sql: &str,
         tenant: Option<&str>,
         max_rows: usize,
     ) -> crate::Result<Vec<serde_json::Value>> {
-        crate::query::sql_guard::validate_read_only(sql)?;
+        self.query_sql_view(sql, tenant, max_rows, &AclView::Bypass)
+    }
 
-        let effective = match tenant {
-            Some(t) => {
+    /// [`Self::query_sql`] for a caller with a view.
+    ///
+    /// SQL callers cannot assert principals, so any view other than [`AclView::Bypass`] reads the
+    /// **unrestricted-only** form of every cognition table: `memories` without rows that carry an
+    /// ACL, and `memory_edges` / `memory_attachments` without the rows tied to such a memory (an
+    /// edge or attachment of a restricted memory is restricted; one whose memory is gone is
+    /// hidden too — fail closed). `memory_grants` names users, not memories, so it needs no
+    /// extra filter. The ACL registry itself is never queryable.
+    pub fn query_sql_view(
+        &self,
+        sql: &str,
+        tenant: Option<&str>,
+        max_rows: usize,
+        view: &AclView,
+    ) -> crate::Result<Vec<serde_json::Value>> {
+        crate::query::sql_guard::validate_read_only(sql)?;
+        crate::query::sql_guard::reject_tables(sql, Self::SQL_FORBIDDEN_TABLES)?;
+
+        let open_only = !view.is_bypass();
+        let effective = match (tenant, open_only) {
+            (None, false) => sql.to_string(),
+            (Some(t), open_only) => {
                 // Rewrite BEFORE touching the catalog, then ensure the per-tenant views exist.
-                let rewritten = crate::query::sql_guard::scope_tables(sql, t, Self::SQL_TABLES)?;
-                if !self.tenant_views_created.contains(t) {
-                    let escaped = t.replace('\'', "''");
-                    let mut batch = String::new();
-                    for table in Self::SQL_TABLES {
-                        let view =
-                            super::episodic::EpisodicStore::tenant_scoped_view_name(table, t);
-                        batch.push_str(&format!(
-                            "CREATE OR REPLACE VIEW {view} AS SELECT * FROM {table} WHERE tenant_id = '{escaped}';"
-                        ));
-                    }
-                    self.write_db
-                        .lock()
-                        .execute_batch(&batch)
-                        .map_err(|e| crate::Error::Query(format!("create tenant view: {e}")))?;
-                    self.tenant_views_created.insert(t.to_string());
+                let suffix = if open_only { "_open" } else { "" };
+                let rewritten =
+                    crate::query::sql_guard::scope_tables_with(sql, Self::SQL_TABLES, &|table| {
+                        format!(
+                            "{}{suffix}",
+                            super::episodic::EpisodicStore::tenant_scoped_view_name(table, t)
+                        )
+                    })?;
+                let key = format!("{t}\u{0}{suffix}");
+                if !self.tenant_views_created.contains(&key) {
+                    self.create_views(Some(t), open_only)?;
+                    self.tenant_views_created.insert(key);
                 }
                 rewritten
             }
-            None => sql.to_string(),
+            (None, true) => {
+                // No tenant bound to the caller (a global key) but a restricted view: the
+                // ACL-open views over every tenant.
+                let rewritten =
+                    crate::query::sql_guard::scope_tables_with(sql, Self::SQL_TABLES, &|table| {
+                        format!("{table}__t_open_all")
+                    })?;
+                let key = "\u{0}open_all".to_string();
+                if !self.tenant_views_created.contains(&key) {
+                    self.create_views(None, true)?;
+                    self.tenant_views_created.insert(key);
+                }
+                rewritten
+            }
         };
 
         let db = self.read_conn();
@@ -1744,9 +2537,13 @@ impl MemoryStore {
     /// Active memories a tenant has explicitly marked published (`metadata.published == true`),
     /// filtered **in SQL** so the LIMIT is applied *after* the published predicate — an older
     /// published memory is never truncated away by newer unpublished ones (unlike fetch-then-filter).
+    ///
+    /// The published view is public and anonymous, so it is **unrestricted-only**: a memory
+    /// carrying an ACL is never published, whatever its metadata says.
     pub async fn list_published(&self, tenant: &str, limit: usize) -> crate::Result<Vec<Memory>> {
         let sql = format!(
             "SELECT {} FROM memories WHERE tenant_id = ? AND state = 'active' \
+             AND acl_set IS NULL \
              AND json_extract_string(metadata, '$.published') = 'true' \
              ORDER BY updated_at DESC LIMIT {}",
             Self::SELECT_COLS,
@@ -1878,6 +2675,13 @@ impl MemoryStore {
             "DELETE FROM memory_edges WHERE tenant_id = ?",
             duckdb::params![tenant],
         );
+        // ACL sets hold principals (emails): erasure takes them too.
+        db.execute(
+            "DELETE FROM memory_acl_sets WHERE tenant_id = ?",
+            duckdb::params![tenant],
+        )
+        .map_err(|e| crate::Error::State(format!("delete acl sets by tenant: {e}")))?;
+        self.acl.clear_tenant(tenant);
         Ok(ids)
     }
 
@@ -2166,14 +2970,25 @@ impl MemoryStore {
     /// Distinct active-memory scopes (user/agent/session) with counts, most-populated first.
     /// Tenant-scoped when `tenant` is `Some`. Complements state/episodic scope enumeration.
     pub async fn scopes(&self, tenant: Option<&str>) -> crate::Result<Vec<MemoryScopeCount>> {
+        self.scopes_view(tenant, &AclView::Bypass).await
+    }
+
+    /// [`Self::scopes`] counting only the rows `view` permits (a count of restricted rows is
+    /// itself a leak: it tells a caller how much it cannot see, per user).
+    pub async fn scopes_view(
+        &self,
+        tenant: Option<&str>,
+        view: &AclView,
+    ) -> crate::Result<Vec<MemoryScopeCount>> {
         let db = self.read_conn();
         let (filter, params): (&str, Vec<String>) = match tenant {
             Some(t) => ("AND tenant_id = ?", vec![t.to_string()]),
             None => ("", vec![]),
         };
+        let acl = view.sql_clause("acl_set");
         let sql = format!(
             "SELECT user_id, agent_id, session_id, COUNT(*) AS n FROM memories \
-             WHERE state = 'active' {filter} \
+             WHERE state = 'active' {filter}{acl} \
              GROUP BY user_id, agent_id, session_id ORDER BY n DESC LIMIT 10000"
         );
         let mut stmt = db
@@ -2483,10 +3298,27 @@ impl MemoryStore {
             }
         };
         let list = columns.join(", ");
+        // The interned ACL sets travel with the rows that point at them. A snapshot taken before
+        // migration 8 has no such table (and no restricted rows): the live sets are just cleared.
+        let snapshot_has_acl_sets = db
+            .prepare("SELECT name FROM pragma_table_info('snap.memory_acl_sets')")
+            .and_then(|mut st| {
+                st.query_map([], |r| r.get::<_, String>(0))
+                    .map(|r| r.count())
+            })
+            .map(|n| n > 0)
+            .unwrap_or(false);
+        let acl_copy = if snapshot_has_acl_sets {
+            "INSERT INTO memory_acl_sets SELECT tenant_id, set_id, principals FROM snap.memory_acl_sets;"
+        } else {
+            ""
+        };
         let swap = format!(
             "BEGIN TRANSACTION;
              DELETE FROM memories;
              INSERT INTO memories ({list}) SELECT {list} FROM snap.memories;
+             DELETE FROM memory_acl_sets;
+             {acl_copy}
              COMMIT;"
         );
         if let Err(e) = db.execute_batch(&swap) {
@@ -2495,7 +3327,8 @@ impl MemoryStore {
             return Err(crate::Error::Storage(format!("memory restore swap: {e}")));
         }
         let _ = db.execute_batch("DETACH snap");
-        Ok(())
+        drop(db);
+        self.reload_acl_sets()
     }
 
     /// Columns present in **both** the live `memories` table and the attached `snap.memories`,
@@ -2545,12 +3378,13 @@ impl MemoryStore {
             .map_err(|e| crate::Error::Query(e.to_string()))?;
         let rows = stmt
             .query_map([], |row| {
-                let memory = Self::parse_memory(row)?;
-                // SELECT_COLS ends at `project` (index 18), so the appended embedding is 19.
+                let (memory, acl_set) = Self::parse_memory(row)?;
+                let memory = self.hydrate(memory, acl_set);
+                // SELECT_COLS ends at `doc_modified` (index 23), so the appended embedding is 24.
                 // Getting this wrong is silent: `query_map` rows that fail to parse are dropped by
                 // the caller's `filter_map(Result::ok)`, so the vector index would simply rebuild
                 // empty on restart with no error anywhere.
-                let emb_str: String = row.get(19)?;
+                let emb_str: String = row.get(Self::EMBEDDING_COL)?;
                 let embedding: Vec<f32> = serde_json::from_str(&emb_str).unwrap_or_default();
                 Ok((memory, embedding))
             })
@@ -2576,7 +3410,66 @@ impl MemoryStore {
         let rows = stmt
             .query_map([limit as i64], Self::parse_memory)
             .map_err(|e| crate::Error::Query(e.to_string()))?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows
+            .filter_map(|r| r.ok())
+            .map(|(m, set)| self.hydrate(m, set))
+            .collect())
+    }
+
+    /// One page of active memories across all scopes in `(created_at, id)` order, strictly after
+    /// `after`, plus the cursor of the next page (`None` once the end was reached).
+    ///
+    /// Keyset pagination over a key that never changes (`created_at` is immutable), so re-writing
+    /// a page — what a re-embedding does — cannot move the rows behind the cursor. The previous
+    /// `LIMIT` on `updated_at` order re-read the same head of the corpus on every call.
+    pub async fn all_active_after(
+        &self,
+        after: Option<&super::episodic::EventCursor>,
+        limit: usize,
+    ) -> crate::Result<(Vec<Memory>, Option<super::episodic::EventCursor>)> {
+        let limit = limit.max(1);
+        let db = self.read_conn();
+        let mut sql = format!(
+            "SELECT {}, epoch_us(created_at) FROM memories WHERE state = 'active'",
+            Self::SELECT_COLS
+        );
+        let mut params: Vec<Box<dyn duckdb::ToSql>> = Vec::new();
+        if let Some(c) = after {
+            sql.push_str(
+                " AND (epoch_us(created_at) > ? OR (epoch_us(created_at) = ? AND id > ?))",
+            );
+            params.push(Box::new(c.ts_micros));
+            params.push(Box::new(c.ts_micros));
+            params.push(Box::new(c.id.clone()));
+        }
+        sql.push_str(" ORDER BY created_at ASC, id ASC LIMIT ?");
+        params.push(Box::new(limit as i64));
+        let mut stmt = db
+            .prepare(&sql)
+            .map_err(|e| crate::Error::Query(e.to_string()))?;
+        let refs: Vec<&dyn duckdb::ToSql> = params.iter().map(|b| b.as_ref()).collect();
+        let rows = stmt
+            .query_map(refs.as_slice(), |row| {
+                let key = super::episodic::EventCursor {
+                    ts_micros: row.get(Self::EMBEDDING_COL)?,
+                    id: row.get(0)?,
+                };
+                Ok((key, Self::parse_memory(row)))
+            })
+            .map_err(|e| crate::Error::Query(e.to_string()))?;
+        let mut out = Vec::new();
+        let mut last = None;
+        let mut read = 0usize;
+        for row in rows {
+            let (key, parsed) = row.map_err(|e| crate::Error::Query(e.to_string()))?;
+            if let Ok((m, set)) = parsed {
+                out.push(self.hydrate(m, set));
+            }
+            last = Some(key);
+            read += 1;
+        }
+        let next = if read >= limit { last } else { None };
+        Ok((out, next))
     }
 
     /// Load just the persisted embedding for a memory id (None if absent/null). Used to preserve
@@ -2931,6 +3824,382 @@ mod tests {
         let loaded = store.load_active_with_embeddings().await.unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].1, vec![0.1, 0.2, 0.3]);
+    }
+
+    // ── ACL + facets (migration 8) ───────────────────────────────────────
+
+    fn tenant_scope() -> MemoryScope {
+        MemoryScope::tenant("acme")
+    }
+
+    fn doc_facets() -> DocFacets {
+        DocFacets {
+            source: Some("confluence".into()),
+            container: Some("ENG".into()),
+            lang: Some("fr".into()),
+            modified_at: Some(
+                DateTime::parse_from_rfc3339("2026-11-30T10:00:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc),
+            ),
+        }
+    }
+
+    fn restricted(content: &str, acl: Option<Vec<String>>) -> Memory {
+        let mut m = Memory::new(tenant_scope(), content);
+        m.acl = acl;
+        m.facets = doc_facets();
+        m
+    }
+
+    fn eng() -> Vec<String> {
+        vec!["user:a@x.fr".to_string(), "group:eng".to_string()]
+    }
+
+    fn column_names(conn: &Connection, table: &str) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+            .unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect()
+    }
+
+    const NEW_COLUMNS: [&str; 5] = [
+        "acl_set",
+        "doc_source",
+        "doc_container",
+        "doc_lang",
+        "doc_modified",
+    ];
+
+    #[test]
+    fn migration_8_applies_on_a_fresh_store() {
+        let store = MemoryStore::new();
+        let db = store.write_db.lock();
+        let cols = column_names(&db, "memories");
+        for c in NEW_COLUMNS {
+            assert!(cols.iter().any(|x| x == c), "missing {c}: {cols:?}");
+        }
+        assert_eq!(
+            column_names(&db, "memory_acl_sets"),
+            vec!["tenant_id", "set_id", "principals"]
+        );
+        let v: i64 = db
+            .query_row(
+                "SELECT MAX(version) FROM memory_schema_migrations",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v, 8);
+    }
+
+    #[tokio::test]
+    async fn migration_8_upgrades_a_store_created_at_v7() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mem.duckdb");
+        let id = Uuid::new_v4();
+        {
+            // A database exactly as release v7 left it: base table + migrations 1..=7 only.
+            let conn = Connection::open(&path).unwrap();
+            MemoryStore::init_schema_with(&conn, &MemoryStore::MIGRATIONS[..7]).unwrap();
+            assert!(!column_names(&conn, "memories").contains(&"acl_set".to_string()));
+            conn.execute(
+                "INSERT INTO memories (id, tenant_id, content, valid_from, created_at, updated_at, \
+                 embedding) VALUES (?, 'acme', 'written before acls', now(), now(), now(), '[0.5,0.5]')",
+                [id.to_string()],
+            )
+            .unwrap();
+        }
+        let store = MemoryStore::open(&path, 2).unwrap();
+        {
+            let db = store.write_db.lock();
+            let cols = column_names(&db, "memories");
+            for c in NEW_COLUMNS {
+                assert!(cols.iter().any(|x| x == c), "missing {c}");
+            }
+        }
+        // The old row is untouched, unrestricted, and still carries its embedding.
+        let old = store.get(id).await.unwrap().unwrap();
+        assert_eq!(old.content, "written before acls");
+        assert!(old.acl.is_none());
+        assert!(old.facets.is_empty());
+        assert_eq!(store.load_active_with_embeddings().await.unwrap().len(), 1);
+        // And the upgraded store accepts restricted rows.
+        let m = restricted("new", Some(eng()));
+        store.insert(&m, None).await.unwrap();
+        assert_eq!(
+            store.get(m.id).await.unwrap().unwrap().acl,
+            Some(eng_sorted())
+        );
+    }
+
+    fn eng_sorted() -> Vec<String> {
+        normalize_principals(&eng())
+    }
+
+    #[test]
+    fn a_failing_migration_fails_store_initialisation() {
+        let conn = Connection::open_in_memory().unwrap();
+        let migrations = [super::super::migrations::Migration {
+            version: 1,
+            sql: "ALTER TABLE no_such_table ADD COLUMN x VARCHAR;",
+        }];
+        let err = MemoryStore::init_schema_with(&conn, &migrations).unwrap_err();
+        assert!(err.to_string().contains("migration v1"), "{err}");
+    }
+
+    #[test]
+    fn open_fails_when_the_schema_cannot_be_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.duckdb");
+        {
+            // `memories` exists but is the wrong kind of object for ALTER TABLE: a VIEW.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE VIEW memories AS SELECT 1 AS id;")
+                .unwrap();
+        }
+        assert!(MemoryStore::open(&path, 1).is_err());
+    }
+
+    #[tokio::test]
+    async fn acl_and_facets_roundtrip_through_every_write_path() {
+        let store = MemoryStore::new();
+
+        // insert
+        let a = restricted("via insert", Some(eng()));
+        store.insert(&a, None).await.unwrap();
+        // upsert_raw (the Raft apply path: this store never saw the original request)
+        let b = restricted("via upsert_raw", Some(vec!["org:all".into()]));
+        store.upsert_raw(&b, None).await.unwrap();
+        // upsert_raw_batch: brand-new rows take the Appender, existing rows INSERT OR REPLACE.
+        let c = restricted("via appender", Some(vec![]));
+        let d = restricted("via appender, unrestricted", None);
+        let mut b2 = b.clone();
+        b2.acl = Some(vec!["group:hr".into()]);
+        b2.facets.container = Some("HR".into());
+        store
+            .upsert_raw_batch(&[
+                MemoryRow {
+                    memory: c.clone(),
+                    embedding: None,
+                },
+                MemoryRow {
+                    memory: d.clone(),
+                    embedding: None,
+                },
+                MemoryRow {
+                    memory: b2.clone(),
+                    embedding: None,
+                },
+            ])
+            .await
+            .unwrap();
+
+        let ga = store.get(a.id).await.unwrap().unwrap();
+        assert_eq!(ga.acl, Some(eng_sorted()));
+        assert_eq!(ga.facets, doc_facets());
+        let gc = store.get(c.id).await.unwrap().unwrap();
+        assert_eq!(
+            gc.acl,
+            Some(vec![]),
+            "[] must stay [] (nobody), not become null"
+        );
+        assert_eq!(gc.facets, doc_facets());
+        let gd = store.get(d.id).await.unwrap().unwrap();
+        assert_eq!(gd.acl, None, "null must stay null (unrestricted)");
+        assert_eq!(gd.facets, doc_facets());
+        // The replaced row took its new ACL and facets.
+        let gb = store.get(b.id).await.unwrap().unwrap();
+        assert_eq!(gb.acl, Some(vec!["group:hr".to_string()]));
+        assert_eq!(gb.facets.container.as_deref(), Some("HR"));
+
+        // The same data comes back through the listing paths (they share `query_memories`).
+        let listed = store.list_active(&tenant_scope(), 10).await.unwrap();
+        assert_eq!(listed.len(), 4);
+        assert!(listed.iter().any(|m| m.id == c.id && m.acl == Some(vec![])));
+
+        // `acl_set` is the content-addressed id, shared by rows with equal principals.
+        let db = store.write_db.lock();
+        let set: i64 = db
+            .query_row(
+                "SELECT acl_set FROM memories WHERE id = ?",
+                [a.id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(set, acl_set_id(&eng()));
+        let unrestricted: Option<i64> = db
+            .query_row(
+                "SELECT acl_set FROM memories WHERE id = ?",
+                [d.id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unrestricted, None);
+    }
+
+    #[tokio::test]
+    async fn acl_sets_survive_a_restart_and_are_interned_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mem.duckdb");
+        let (x, y) = (
+            restricted("x", Some(eng())),
+            // Same principals, different order + a duplicate: the same set.
+            restricted(
+                "y",
+                Some(vec![
+                    "group:eng".into(),
+                    "user:a@x.fr".into(),
+                    "group:eng".into(),
+                ]),
+            ),
+        );
+        {
+            let store = MemoryStore::open(&path, 1).unwrap();
+            store.insert(&x, None).await.unwrap();
+            store.insert(&y, None).await.unwrap();
+            let n: i64 = store
+                .write_db
+                .lock()
+                .query_row("SELECT COUNT(*) FROM memory_acl_sets", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 1, "equal principal sets share one row");
+        }
+        let store = MemoryStore::open(&path, 1).unwrap();
+        assert_eq!(
+            store.get(x.id).await.unwrap().unwrap().acl,
+            Some(eng_sorted())
+        );
+        assert_eq!(
+            store.get(y.id).await.unwrap().unwrap().acl,
+            Some(eng_sorted())
+        );
+        // The registry was reloaded from disk: the caller's allowed sets resolve.
+        let view = store.acl_view("acme", &["group:eng".to_string()]);
+        assert!(view.permits(Some(acl_set_id(&eng()))));
+        assert!(!store
+            .acl_view("acme", &["group:other".to_string()])
+            .permits(Some(acl_set_id(&eng()))));
+        assert!(store.acl_view("acme", &[]).permits(None));
+        assert!(!store
+            .acl_view("acme", &[])
+            .permits(Some(acl_set_id(&eng()))));
+        assert!(!store
+            .acl_view("globex", &["group:eng".to_string()])
+            .permits(Some(acl_set_id(&eng()))));
+    }
+
+    #[tokio::test]
+    async fn a_row_naming_an_unknown_acl_set_is_visible_to_nobody() {
+        // `acl: None` means "everyone may read". A row whose set went missing from
+        // `memory_acl_sets` must therefore never hydrate to `None`.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mem.duckdb");
+        let x = restricted("x", Some(eng()));
+        {
+            let store = MemoryStore::open(&path, 1).unwrap();
+            store.insert(&x, None).await.unwrap();
+            store
+                .write_db
+                .lock()
+                .execute("DELETE FROM memory_acl_sets", [])
+                .unwrap();
+        }
+        let store = MemoryStore::open(&path, 1).unwrap();
+        let read = store.get(x.id).await.unwrap().unwrap();
+        assert_eq!(read.acl, Some(Vec::new()), "fail closed, not unrestricted");
+        assert!(!store
+            .acl_view("acme", &eng())
+            .permits(Some(acl_set_id(&eng()))));
+    }
+
+    #[tokio::test]
+    async fn embedding_is_still_loaded_after_the_new_columns() {
+        // `load_active_with_embeddings` reads the embedding by position; a wrong index makes every
+        // row fail to parse and the vector index silently rebuilds empty.
+        let store = MemoryStore::new();
+        let m = restricted("vectorized and restricted", Some(eng()));
+        store.insert(&m, Some(&[0.1, 0.2, 0.3])).await.unwrap();
+        let plain = Memory::new(tenant_scope(), "plain");
+        store
+            .upsert_raw_batch(&[MemoryRow {
+                memory: plain.clone(),
+                embedding: Some(vec![0.4, 0.5, 0.6]),
+            }])
+            .await
+            .unwrap();
+        let mut loaded = store.load_active_with_embeddings().await.unwrap();
+        loaded.sort_by(|a, b| a.0.content.cmp(&b.0.content));
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].0.content, "plain");
+        assert_eq!(loaded[0].1, vec![0.4, 0.5, 0.6]);
+        assert_eq!(loaded[1].1, vec![0.1, 0.2, 0.3]);
+        assert_eq!(loaded[1].0.acl, Some(eng_sorted()));
+        assert_eq!(loaded[1].0.facets, doc_facets());
+    }
+
+    #[tokio::test]
+    async fn tenant_erasure_drops_its_acl_sets() {
+        let store = MemoryStore::new();
+        store
+            .insert(&restricted("x", Some(eng())), None)
+            .await
+            .unwrap();
+        let mut other = restricted("y", Some(eng()));
+        other.scope = MemoryScope::tenant("globex");
+        store.insert(&other, None).await.unwrap();
+        store.delete_by_tenant("acme").await.unwrap();
+        assert!(store.acl_registry().is_empty("acme"));
+        assert_eq!(store.acl_registry().len("globex"), 1);
+        let n: i64 = store
+            .write_db
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM memory_acl_sets WHERE tenant_id = 'acme'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn backup_and_restore_carry_the_acl_sets() {
+        let dir = tempfile::tempdir().unwrap();
+        let export = dir.path().join("export");
+        let src = MemoryStore::open(&dir.path().join("src.duckdb"), 1).unwrap();
+        let m = restricted("secret", Some(eng()));
+        src.insert(&m, None).await.unwrap();
+        src.export_to(&export).unwrap();
+
+        // Restoring into a store that knows nothing of the set: rows AND sets must come back.
+        let dst = MemoryStore::open(&dir.path().join("dst.duckdb"), 1).unwrap();
+        assert!(dst.acl_registry().is_empty("acme"));
+        dst.restore_from_export(&export, &dir.path().join("staging.duckdb"))
+            .unwrap();
+        let back = dst.get(m.id).await.unwrap().unwrap();
+        assert_eq!(back.acl, Some(eng_sorted()));
+        assert_eq!(back.facets, doc_facets());
+        assert!(dst
+            .acl_view("acme", &["group:eng".to_string()])
+            .permits(Some(acl_set_id(&eng()))));
+    }
+
+    #[test]
+    fn memory_input_builders_normalise_the_acl() {
+        let i = MemoryInput::new(tenant_scope(), "c")
+            .with_acl(vec!["b".into(), "a".into(), "b".into()])
+            .with_facets(doc_facets());
+        assert_eq!(i.acl, Some(vec!["a".to_string(), "b".to_string()]));
+        assert_eq!(i.facets, doc_facets());
+        assert_eq!(
+            MemoryInput::new(tenant_scope(), "c").with_acl(vec![]).acl,
+            Some(vec![])
+        );
+        assert_eq!(MemoryInput::new(tenant_scope(), "c").acl, None);
     }
 
     #[test]
