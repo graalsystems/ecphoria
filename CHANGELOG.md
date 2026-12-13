@@ -2,20 +2,23 @@
 
 All notable changes to Ecphoria will be documented in this file.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-13
 
 ### Features
 
+- *(documents)* **A document index with per-document permissions.** `POST /api/v1/documents/batch` ingests documents with a source, a container and an ACL of opaque principals (`null`: unrestricted, `[]`: nobody); `/documents/acl` changes permissions without re-ingesting, `/documents/expire` removes documents, `/documents/search` and `/documents/read` answer under the caller's principals, `/documents/stats` counts. The ACL is enforced inside the lexical and the vector arm, before candidates are chosen, and fails closed on an unknown attribute. Every write is replicated. See `docs/security.md` and `docs/knowledge-base.md`.
+- *(auth)* A `service` role (`<secret>@<tenant>:service`): read-only, it asserts the principals of the person it serves with `X-Ecphoria-Principals`, over REST and MCP (`search_documents`, `read_document`). SQL and PG-wire cannot assert principals.
+- *(lexical)* `memory.lexical.profile = "multilingual"` with `memory.lexical.languages`: per-language stemming and stop words, accents folded. Measured with a real embedding model on a French corpus in `docs/benchmarks-kb.md`.
+- *(gateway)* TLS on the HTTP port (`gateway.tls`: certificate and key re-read every 30 s, no clear-text fallback) and leader forwarding over https (`cluster.peer_http_ca_path`); chart `config.gateway.tls.existingSecret`.
 - *(memory)* The memory-layer vector index is saved (`<memories.duckdb>.vectors/`, atomic rename, `header.json` written last) and verified on load: kind, format version, dimension, scalar, metric, connectivity, file sizes, graph metadata, duplicate ids. Any refusal is a logged rebuild, never a crash. At boot the index is reconciled against `memories` by keyset paging (rows added, expired or re-permissioned after the save are fixed; rows within `memory.vector.replay_margin_secs` of the save are re-read). A re-embedding invalidates the saved copy. Periodic and shutdown saves; `[memory.vector]` settings.
 - *(memory)* `memory.vector.scalar` = `f32` | `f16` | `i8` (changing it rebuilds the index). Measured memory and recall in `docs/benchmarks-kb.md`.
 - *(lexical)* The FTS5 index is kept across a clean restart (fingerprint of the active rows) and rebuilt after a crash or a profile change by keyset paging, 5 000 rows per transaction, instead of an OFFSET walk.
 - *(documents)* Batch ingest looks up the existing sections of a whole batch in one query per 1 000 documents instead of two queries per document or section (per-document lookups scaled with the corpus: 7.6 ms each at 80k rows).
 - *(bench)* `examples/kb_scale.rs`: document + ACL scale benchmark (ingest, RSS, restart with and without the saved index, latency percentiles, recall@10 against an exact search, leak check).
-
 - *(gateway)* The gRPC port (9432) serves TLS when `gateway.tls` is set: the same certificate, the same 30 s reload as the HTTP port (`tls::grpc_incoming`: our own accept + rustls handshake, ALPN `h2` only, fed to tonic with `serve_with_incoming_shutdown`). A plaintext gRPC client is refused and an unloadable certificate is a startup error; with no `gateway.tls` behaviour is unchanged (plaintext). **Upgrade note:** gRPC clients of a TLS-enabled gateway must now use a TLS channel.
 - *(bench)* `examples/kb_scale.rs --threads N` (concurrent latency phase, QPS per reader class) and `--save-during-ingest-every <docs>` (pause caused by a vector-index save during ingestion); `ops/bench/http_ingest.py` (throughput of `POST /documents/batch` over HTTP, several nodes round-robin); `examples/kb_eval.rs` runs on another corpus (`KB_GOLD`, `KB_INCLUDE`, `KB_EXCLUDE`), with the multilingual lexical profile (`KB_LEXICAL_PROFILE`, `KB_LANGUAGES`) and a real embedding server (`ECPHORIA_EMBEDDING__*`), and reports lexical / vector / hybrid per category.
 
-### Fixes
+### Bug Fixes
 
 - *(cluster)* A write that loses the leadership between routing and proposal is answered `503 NOT_LEADER` (retry), not `500 CLUSTER_WRITE_ERROR`: the consensus library's "has to forward request to" answer was not recognised as a leadership change.
 - *(documents)* The legacy `POST /api/v1/documents` is replicated and role-checked like the batch route. It used to apply the write on the node that received it, with no role check, so in cluster mode followers never got the rows and any authenticated key that reached the route could write. It is now a one-item batch (`document_plan_batch` then the same Raft write); `writer` or `admin` only (a `reader`, `service` or `agent` key gets 403). `project` stays optional and the response keeps its flat shape. The route cannot state an audience, so it is a content-only update: re-ingesting an existing document through it keeps the document's current ACL and facets (it no longer makes a restricted document unrestricted nor resets its source/container/title), and a new document is created unrestricted with no facets (`document_current_audience`).
