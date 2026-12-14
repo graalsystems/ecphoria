@@ -29,6 +29,8 @@ LLM proxy) into calls on `ecphoria_core::EcphoriaEngine`. Also handles authentic
 |--------|------|---------|------|--------|
 | GET | `/health` | health check | No | **Working** |
 | GET | `/ready` | readiness probe | No | **Working** |
+| GET | `/ui` | embedded admin console (HTML; graal design-system CSS inlined at first use, `data-theme` + theme link only when `[ui]` is set) | No | **Working** |
+| GET | `/ui/theme.css` | deployment theme from `[ui] theme_css` (`text/css`; 404 when unset) | No | **Working** |
 | GET | `/metrics` | Prometheus metrics | No | **Working** |
 | POST | `/api/v1/query` | SQL query via DuckDB | Yes* | **Working** |
 | POST | `/api/v1/ingest` | event ingestion (tenant-aware) | Yes* | **Working** |

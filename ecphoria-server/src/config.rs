@@ -2,6 +2,7 @@
 
 use ecphoria_cluster::ClusterConfig;
 use ecphoria_core::CoreConfig;
+use ecphoria_gateway::rest::ui::UiConfig;
 use ecphoria_gateway::server::GatewayConfig;
 use serde::Deserialize;
 
@@ -20,10 +21,21 @@ pub struct ServerConfig {
 struct GatewayAndCluster {
     gateway: GatewayConfig,
     cluster: ClusterConfig,
+    /// Admin console theme (`[ui]`, `ECPHORIA_UI__THEME_CSS` / `ECPHORIA_UI__THEME_ID`); handed to
+    /// the gateway as `gateway.ui`.
+    ui: UiConfig,
 }
 
 /// Load configuration from ecphoria.toml + ECPHORIA_ env vars.
 pub fn load() -> anyhow::Result<ServerConfig> {
+    load_with_env(None)
+}
+
+/// [`load`], reading the `ECPHORIA_*` variables from `env` instead of the process environment when
+/// given (tests: no global state to race on).
+fn load_with_env(
+    env: Option<std::collections::HashMap<String, String>>,
+) -> anyhow::Result<ServerConfig> {
     let config = config::Config::builder()
         .add_source(config::File::with_name("ecphoria").required(false))
         // `prefix_separator("_")` so the documented single-underscore form works
@@ -33,7 +45,8 @@ pub fn load() -> anyhow::Result<ServerConfig> {
         .add_source(
             config::Environment::with_prefix("ECPHORIA")
                 .prefix_separator("_")
-                .separator("__"),
+                .separator("__")
+                .source(env),
         )
         .build()?;
 
@@ -54,9 +67,11 @@ pub fn load() -> anyhow::Result<ServerConfig> {
     let rest: GatewayAndCluster = config.try_deserialize().map_err(|e| {
         anyhow::anyhow!("invalid configuration (check ECPHORIA_* env vars / ecphoria.toml): {e}")
     })?;
+    let mut gateway = rest.gateway;
+    gateway.ui = rest.ui;
     Ok(ServerConfig {
         core,
-        gateway: rest.gateway,
+        gateway,
         cluster: rest.cluster,
     })
 }
@@ -69,5 +84,40 @@ mod tests {
     fn load_defaults() {
         let config = load().unwrap();
         assert_eq!(config.gateway.listen, "0.0.0.0:8432");
+        assert_eq!(config.gateway.ui, UiConfig::default());
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> Option<std::collections::HashMap<String, String>> {
+        Some(
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn ui_section_reads_the_env_overrides() {
+        let c = load_with_env(env(&[
+            ("ECPHORIA_UI__THEME_CSS", "/etc/ecphoria/theme.css"),
+            ("ECPHORIA_UI__THEME_ID", "acme"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            c.gateway.ui.theme_css.as_deref(),
+            Some("/etc/ecphoria/theme.css")
+        );
+        assert_eq!(c.gateway.ui.theme_id.as_deref(), Some("acme"));
+    }
+
+    #[test]
+    fn ui_section_reads_toml() {
+        let ui: GatewayAndCluster = toml::from_str(
+            "[ui]\ntheme_css = \"/t.css\"\ntheme_id = \"night\"\n[gateway]\nlisten = \"127.0.0.1:1\"",
+        )
+        .unwrap();
+        assert_eq!(ui.ui.theme_css.as_deref(), Some("/t.css"));
+        assert_eq!(ui.ui.theme_id.as_deref(), Some("night"));
+        assert_eq!(ui.gateway.listen, "127.0.0.1:1");
     }
 }
