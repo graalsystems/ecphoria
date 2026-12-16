@@ -4105,3 +4105,28 @@ async fn a_batched_change_set_still_derives_the_graph() {
         .len();
     assert_eq!(got, want);
 }
+
+/// `/health` and `/ready` call `check_episodic`. Behind the write lock, a long document batch made
+/// the liveness probe time out and Kubernetes restarted the store, losing the batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_check_does_not_wait_for_the_write_lock() {
+    use std::time::Duration;
+    let engine = EcphoriaEngine::new(inmem_config()).await.unwrap();
+    let episodic = engine.episodic.clone();
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _guard = episodic.write_conn();
+        held_tx.send(()).unwrap();
+        let _ = release_rx.recv_timeout(Duration::from_secs(30));
+    });
+    held_rx.recv().unwrap();
+    let checked = tokio::time::timeout(Duration::from_secs(2), engine.check_episodic()).await;
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    assert_eq!(
+        checked,
+        Ok(true),
+        "the health check waited for the write lock"
+    );
+}

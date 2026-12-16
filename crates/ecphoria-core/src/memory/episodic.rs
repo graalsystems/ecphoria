@@ -169,6 +169,12 @@ impl EpisodicStore {
         })
     }
 
+    /// Liveness check: a trivial query on a read connection. It never waits behind the write
+    /// connection, which a large document batch can hold for longer than a probe's timeout.
+    pub fn ping(&self) -> bool {
+        self.read_conn().execute_batch("SELECT 1").is_ok()
+    }
+
     /// Acquire the write connection (for DDL, backup, retention operations).
     pub fn write_conn(&self) -> parking_lot::MutexGuard<'_, Connection> {
         self.write_db.lock()
