@@ -5398,12 +5398,9 @@ impl EcphoriaEngine {
     /// Check if the DuckDB episodic store is accessible.
     pub async fn check_episodic(&self) -> bool {
         let episodic = self.episodic.clone();
-        tokio::task::spawn_blocking(move || {
-            let db = episodic.write_conn();
-            db.execute_batch("SELECT 1").is_ok()
-        })
-        .await
-        .unwrap_or(false)
+        tokio::task::spawn_blocking(move || episodic.ping())
+            .await
+            .unwrap_or(false)
     }
 
     /// Check if the SQLite state store is accessible.
