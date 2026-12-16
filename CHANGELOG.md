@@ -2,6 +2,16 @@
 
 All notable changes to Ecphoria will be documented in this file.
 
+## [0.3.2] - 2026-12-16
+
+### Features
+
+- *(admin)* The admin console (`/ui`) is drawn with the graal design system, and a deployment can apply its own theme (see `docs/deployment.md`).
+
+### Bug Fixes
+
+- *(health)* `/health` and `/ready` no longer wait for the write lock. They checked the episodic store with `SELECT 1` on the write connection, which a large `POST /api/v1/documents/batch` holds for the whole write. On a small node (0.5 CPU) the liveness probe timed out during a 200-document batch, and Kubernetes restarted the store mid-batch, losing it: three restarts in one load. The check now runs on a read connection.
+
 ## [0.3.1] - 2026-12-13
 
 ### Bug Fixes
