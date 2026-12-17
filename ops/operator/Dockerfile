@@ -21,7 +21,8 @@ COPY . .
 RUN cargo auditable build --release --bin ecphoria-operator && strip target/release/ecphoria-operator
 
 FROM alpine:3.21 AS runtime
-RUN apk add --no-cache ca-certificates && adduser -D -u 1000 operator
+# `apk upgrade` first: the base tag can lag behind security fixes already in the Alpine repository.
+RUN apk upgrade --no-cache && apk add --no-cache ca-certificates && adduser -D -u 1000 operator
 COPY --from=builder /app/target/release/ecphoria-operator /usr/local/bin/ecphoria-operator
 USER operator
 ENTRYPOINT ["ecphoria-operator"]

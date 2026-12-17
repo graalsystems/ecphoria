@@ -40,7 +40,10 @@ FROM alpine:3.21 AS runtime
 # named volume, on first use) is writable. Without it the directory was root's: every store failed
 # to open and, before a store that cannot be opened stopped the start, the server ran in memory
 # without saying so. A bind mount or a Kubernetes volume keeps its own owner (fsGroup).
-RUN apk add --no-cache ca-certificates curl && \
+# `apk upgrade` first: the base tag is rebuilt only from time to time, and its packages (busybox
+# among them) can lag behind security fixes already published in the Alpine repository.
+RUN apk upgrade --no-cache && \
+    apk add --no-cache ca-certificates curl && \
     adduser -D -u 1000 ecphoria && \
     mkdir -p /data && chown ecphoria:ecphoria /data
 COPY --from=builder /app/target/release/ecphoria-server /usr/local/bin/ecphoria-server
