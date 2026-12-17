@@ -2033,6 +2033,9 @@ impl EcphoriaEngine {
         let rows = self.preserve_embeddings(rows).await?;
         self.memory_store.upsert_raw_batch(&rows).await?;
         let mut lexical_upserts: Vec<crate::memory::lexical::LexicalEntry> = Vec::new();
+        // Removed in one lexical transaction below, before the upserts (the order the per-row
+        // removals had): one commit per row made re-importing edited documents take minutes.
+        let mut lexical_removals: Vec<uuid::Uuid> = Vec::new();
         for row in &rows {
             let scope_key = crate::memory::cognition::scope_partition_key(&row.memory.scope);
             match row.memory.state {
@@ -2064,9 +2067,15 @@ impl EcphoriaEngine {
                         &row.memory,
                     ));
                 }
-                _ => self.forget_indexes(row.memory.id).await,
+                _ => {
+                    let _ = self.memory_index.delete(row.memory.id).await;
+                    lexical_removals.push(row.memory.id);
+                }
             }
             self.publish_memory_change(&row.memory);
+        }
+        if let Err(e) = self.lexical_index.remove_batch(&lexical_removals) {
+            tracing::warn!(error = %e, rows = lexical_removals.len(), "lexical batch remove failed");
         }
         if let Err(e) = self.lexical_index.upsert_batch(&lexical_upserts) {
             tracing::warn!(error = %e, rows = lexical_upserts.len(), "lexical batch upsert failed");

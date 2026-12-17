@@ -855,6 +855,37 @@ impl Default for MemoryStore {
     }
 }
 
+/// The columns the batched write paths fill, in the Appender's order.
+const MEMORY_COLUMNS: [&str; 26] = [
+    "id",
+    "tenant_id",
+    "user_id",
+    "agent_id",
+    "session_id",
+    "subject",
+    "content",
+    "importance",
+    "valid_from",
+    "valid_to",
+    "state",
+    "supersedes",
+    "source_event_ids",
+    "version",
+    "created_at",
+    "updated_at",
+    "metadata",
+    "mem_type",
+    "embedding",
+    "project",
+    "kind",
+    "acl_set",
+    "doc_source",
+    "doc_container",
+    "doc_lang",
+    "doc_modified",
+];
+const MEMORY_COLS: &str = "id, tenant_id, user_id, agent_id, session_id, subject, content, importance, valid_from, valid_to, state, supersedes, source_event_ids, version, created_at, updated_at, metadata, mem_type, embedding, project, kind, acl_set, doc_source, doc_container, doc_lang, doc_modified";
+
 impl MemoryStore {
     const DEFAULT_READ_POOL_SIZE: usize = 4;
 
@@ -1504,74 +1535,36 @@ impl MemoryStore {
         if updates.is_empty() {
             return Ok(());
         }
-        let rows = updates;
+        // Rows that replace a stored one go through a staging table filled by the Appender, then
+        // one set-based `INSERT OR REPLACE … SELECT`, in a single transaction. A row-at-a-time
+        // `INSERT OR REPLACE` cost ~10 ms per row: re-importing 200 edited documents (6 000
+        // superseded sections) took over a minute. The last row of an id wins, as it did row by row.
+        let mut last: std::collections::HashMap<Uuid, usize> = std::collections::HashMap::new();
+        for (i, r) in updates.iter().enumerate() {
+            last.insert(r.memory.id, i);
+        }
+        let rows: Vec<&MemoryRow> = updates
+            .iter()
+            .enumerate()
+            .filter(|(i, r)| last.get(&r.memory.id) == Some(i))
+            .map(|(_, r)| *r)
+            .collect();
         let db = self.write_db.lock();
+        db.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS memories_replace AS SELECT * FROM memories LIMIT 0;
+             DELETE FROM memories_replace;",
+        )
+        .map_err(|e| crate::Error::Ingest(format!("staging table: {e}")))?;
         db.execute_batch("BEGIN TRANSACTION")
             .map_err(|e| crate::Error::Ingest(format!("begin transaction: {e}")))?;
         let result = (|| {
-            let mut stmt = db
-                .prepare(
-                    "INSERT OR REPLACE INTO memories
-                     (id, tenant_id, user_id, agent_id, session_id, subject, content, importance,
-                      valid_from, valid_to, state, supersedes, source_event_ids, version,
-                      created_at, updated_at, metadata, mem_type, embedding, project, kind, acl_set, doc_source, doc_container, doc_lang, doc_modified)
-                     VALUES (?,?,?,?,?,?,?,?, ?::TIMESTAMPTZ,?::TIMESTAMPTZ,?,?,?,?, \
-                             ?::TIMESTAMPTZ,?::TIMESTAMPTZ,?::JSON,?,?::JSON,?,?, \
-                     ?,?,?,?,?::TIMESTAMPTZ)",
-                )
-                .map_err(|e| crate::Error::Ingest(format!("prepare error: {e}")))?;
-            for row in rows {
-                let memory = &row.memory;
-                let source_ids = if memory.source_event_ids.is_empty() {
-                    None
-                } else {
-                    Some(
-                        memory
-                            .source_event_ids
-                            .iter()
-                            .map(|id| id.to_string())
-                            .collect::<Vec<_>>()
-                            .join(","),
-                    )
-                };
-                let embedding_json = row
-                    .embedding
-                    .as_ref()
-                    .map(|e| serde_json::to_string(e).unwrap_or_default());
-                let metadata_str =
-                    serde_json::to_string(&memory.metadata).unwrap_or_else(|_| "{}".into());
-                let acl_set = self.intern_acl(&db, memory)?;
-                stmt.execute(duckdb::params![
-                    memory.id.to_string(),
-                    memory.scope.tenant_id,
-                    memory.scope.user_id,
-                    memory.scope.agent_id,
-                    memory.scope.session_id,
-                    memory.subject,
-                    memory.content,
-                    memory.importance as f64,
-                    memory.valid_from.to_rfc3339(),
-                    memory.valid_to.map(|t| t.to_rfc3339()),
-                    memory.state.as_str(),
-                    memory.supersedes.map(|s| s.to_string()),
-                    source_ids,
-                    memory.version as i64,
-                    memory.created_at.to_rfc3339(),
-                    memory.updated_at.to_rfc3339(),
-                    metadata_str,
-                    memory.mem_type,
-                    embedding_json,
-                    memory.project,
-                    fact_kind_of(memory),
-                    acl_set,
-                    memory.facets.source.clone(),
-                    memory.facets.container.clone(),
-                    memory.facets.lang.clone(),
-                    memory.facets.modified_at.map(|t| t.to_rfc3339()),
-                ])
-                .map_err(|e| crate::Error::Ingest(format!("insert memory: {e}")))?;
-            }
-            Ok(())
+            self.append_rows(&db, "memories_replace", &rows)?;
+            db.execute_batch(&format!(
+                "INSERT OR REPLACE INTO memories ({MEMORY_COLS}) \
+                 SELECT {MEMORY_COLS} FROM memories_replace;
+                 DELETE FROM memories_replace;"
+            ))
+            .map_err(|e| crate::Error::Ingest(format!("replace memories: {e}")))
         })();
         match result {
             Ok(()) => {
@@ -1753,44 +1746,19 @@ impl MemoryStore {
     /// `Value::Timestamp`; `JSON` columns take their serialized string. Mirrors
     /// [`super::episodic::EpisodicStore`]'s `append_fast`.
     fn append_new_batch(&self, rows: &[&MemoryRow]) -> crate::Result<()> {
+        let db = self.write_db.lock();
+        self.append_rows(&db, "memories", rows)
+    }
+
+    /// Append rows to `table` (`memories`, or its staging copy) with the DuckDB Appender.
+    fn append_rows(&self, db: &Connection, table: &str, rows: &[&MemoryRow]) -> crate::Result<()> {
         use duckdb::types::{TimeUnit, Value};
         let ts = |dt: DateTime<Utc>| Value::Timestamp(TimeUnit::Microsecond, dt.timestamp_micros());
         let ts_opt = |o: Option<DateTime<Utc>>| o.map_or(Value::Null, ts);
 
-        let db = self.write_db.lock();
         {
             let mut appender = db
-                .appender_with_columns(
-                    "memories",
-                    &[
-                        "id",
-                        "tenant_id",
-                        "user_id",
-                        "agent_id",
-                        "session_id",
-                        "subject",
-                        "content",
-                        "importance",
-                        "valid_from",
-                        "valid_to",
-                        "state",
-                        "supersedes",
-                        "source_event_ids",
-                        "version",
-                        "created_at",
-                        "updated_at",
-                        "metadata",
-                        "mem_type",
-                        "embedding",
-                        "project",
-                        "kind",
-                        "acl_set",
-                        "doc_source",
-                        "doc_container",
-                        "doc_lang",
-                        "doc_modified",
-                    ],
-                )
+                .appender_with_columns(table, &MEMORY_COLUMNS)
                 .map_err(|e| crate::Error::Ingest(format!("memories appender: {e}")))?;
             for row in rows {
                 let m = &row.memory;
@@ -1805,7 +1773,7 @@ impl MemoryStore {
                             .join(","),
                     )
                 };
-                let acl_set = self.intern_acl(&db, m)?;
+                let acl_set = self.intern_acl(db, m)?;
                 appender
                     .append_row(duckdb::params![
                         m.id.to_string(),
@@ -3962,6 +3930,61 @@ mod tests {
                 .unwrap();
         }
         assert!(MemoryStore::open(&path, 1).is_err());
+    }
+
+    #[tokio::test]
+    async fn replaced_rows_are_written_as_one_set_and_the_last_row_of_an_id_wins() {
+        let store = MemoryStore::new();
+        let rows = |ms: &[&Memory]| -> Vec<MemoryRow> {
+            ms.iter()
+                .map(|m| MemoryRow {
+                    memory: (*m).clone(),
+                    embedding: None,
+                })
+                .collect()
+        };
+        let a = restricted("first text of a", Some(eng()));
+        let b = restricted("first text of b", None);
+        store.upsert_raw_batch(&rows(&[&a, &b])).await.unwrap();
+
+        // `a` is superseded (the re-import of an edited section), `b` is sent twice in the batch.
+        let mut a2 = a.clone();
+        a2.state = MemoryState::Superseded;
+        a2.valid_to = Some(Utc::now());
+        let mut b2 = b.clone();
+        b2.content = "intermediate text of b".into();
+        let mut b3 = b.clone();
+        b3.content = "final text of b".into();
+        b3.acl = Some(vec!["group:hr".into()]);
+        store
+            .upsert_raw_batch(&rows(&[&a2, &b2, &b3]))
+            .await
+            .unwrap();
+
+        let ga = store.get(a.id).await.unwrap().unwrap();
+        assert_eq!(ga.state, MemoryState::Superseded);
+        assert!(ga.valid_to.is_some());
+        assert_eq!(ga.content, "first text of a");
+        let gb = store.get(b.id).await.unwrap().unwrap();
+        assert_eq!(gb.content, "final text of b");
+        assert_eq!(gb.acl, Some(vec!["group:hr".to_string()]));
+
+        // A second replacing batch on the same connection: the staging table starts empty.
+        let mut b4 = b3.clone();
+        b4.content = "fourth text of b".into();
+        store.upsert_raw_batch(&rows(&[&b4])).await.unwrap();
+        assert_eq!(
+            store.get(b.id).await.unwrap().unwrap().content,
+            "fourth text of b"
+        );
+        let db = store.write_db.lock();
+        let total: i64 = db
+            .query_row("SELECT count(*) FROM memories", [], |r| r.get(0))
+            .unwrap();
+        let staged: i64 = db
+            .query_row("SELECT count(*) FROM memories_replace", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((total, staged), (2, 0));
     }
 
     #[tokio::test]
