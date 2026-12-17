@@ -362,18 +362,40 @@ impl LexicalIndex {
 
     /// Remove a memory from the index. Absent ids are a no-op.
     pub fn remove(&self, id: Uuid) -> crate::Result<()> {
+        self.remove_batch(std::slice::from_ref(&id))
+    }
+
+    /// Remove many memories in a single transaction. Absent ids are a no-op.
+    ///
+    /// The counterpart of [`Self::upsert_batch`]: one commit (and one fsync) for the whole set.
+    /// Re-importing an edited document expires its previous sections, and removing them one
+    /// transaction each cost ~30 ms per section: 200 re-imported documents took minutes instead of
+    /// seconds, holding the server busy long enough to fail its liveness probe on a small node.
+    pub fn remove_batch(&self, ids: &[Uuid]) -> crate::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
         let mut db = self.db.lock();
         let tx = db
             .transaction()
             .map_err(|e| crate::Error::Storage(format!("lexical tx: {e}")))?;
-        let id_s = id.to_string();
-        tx.execute(
-            "DELETE FROM mem_fts WHERE rowid = (SELECT rowid FROM mem_docs WHERE id = ?1)",
-            [&id_s],
-        )
-        .map_err(|e| crate::Error::Storage(format!("lexical delete: {e}")))?;
-        tx.execute("DELETE FROM mem_docs WHERE id = ?1", [&id_s])
-            .map_err(|e| crate::Error::Storage(format!("lexical doc delete: {e}")))?;
+        {
+            let mut fts = tx
+                .prepare_cached(
+                    "DELETE FROM mem_fts WHERE rowid = (SELECT rowid FROM mem_docs WHERE id = ?1)",
+                )
+                .map_err(|e| crate::Error::Storage(format!("lexical delete: {e}")))?;
+            let mut docs = tx
+                .prepare_cached("DELETE FROM mem_docs WHERE id = ?1")
+                .map_err(|e| crate::Error::Storage(format!("lexical doc delete: {e}")))?;
+            for id in ids {
+                let id_s = id.to_string();
+                fts.execute([&id_s])
+                    .map_err(|e| crate::Error::Storage(format!("lexical delete: {e}")))?;
+                docs.execute([&id_s])
+                    .map_err(|e| crate::Error::Storage(format!("lexical doc delete: {e}")))?;
+            }
+        }
         tx.commit()
             .map_err(|e| crate::Error::Storage(format!("lexical commit: {e}")))?;
         Ok(())
@@ -801,6 +823,25 @@ mod tests {
         ix.put(Uuid::new_v4(), "t", None, None, "another note");
         ix.clear().unwrap();
         assert!(ix.is_empty());
+    }
+
+    #[test]
+    fn remove_batch_removes_only_the_named_ids() {
+        let ix = idx();
+        let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        ix.put(a, "t", None, None, "alpha section");
+        ix.put(b, "t", None, None, "beta section");
+        ix.put(c, "t", None, None, "gamma section");
+
+        // An id that was never indexed is a no-op, like `remove`.
+        ix.remove_batch(&[a, c, Uuid::new_v4()]).unwrap();
+
+        assert_eq!(ix.len(), 1);
+        assert!(ix.search("t", None, "alpha", 10).unwrap().is_empty());
+        assert!(ix.search("t", None, "gamma", 10).unwrap().is_empty());
+        assert_eq!(ix.search("t", None, "beta", 10).unwrap().len(), 1);
+        ix.remove_batch(&[]).unwrap();
+        assert_eq!(ix.len(), 1);
     }
 
     #[test]
