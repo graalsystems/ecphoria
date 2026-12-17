@@ -2,6 +2,13 @@
 
 All notable changes to Ecphoria will be documented in this file.
 
+## [0.3.3] - 2026-12-17
+
+### Bug Fixes
+
+- *(documents)* Re-importing documents whose text changed writes its changes as one set. Each superseded section was removed from the lexical index in its own SQLite transaction, and each replaced row written with its own DuckDB `INSERT OR REPLACE`: 200 edited documents took about 200 s instead of 3 s, and on a 0.5-CPU node `/health` stopped answering until the liveness probe restarted the server mid-batch. Measured on the same re-import: 3.9 s per 200 documents, 7.5 to 11.9 s at 0.5 CPU.
+- *(image)* The server and operator images upgrade their Alpine packages at build time. `alpine:3.21` still shipped busybox `1.37.0-r14` (CVE-2026-140044, HIGH on busybox, busybox-binsh and ssl_client), fixed in `r15`, which the Alpine repository already had. Trivy finds no HIGH or CRITICAL issue in the new runtime layer.
+
 ## [0.3.2] - 2026-12-16
 
 ### Features
