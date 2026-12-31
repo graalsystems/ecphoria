@@ -147,7 +147,10 @@ pub fn router_with_engine_and_auth(
             "/admin/retention/policies",
             axum::routing::get(handlers::retention_policies).put(handlers::retention_policies),
         )
-        .route("/admin/tenants", axum::routing::post(handlers::create_tenant))
+        .route(
+            "/admin/tenants",
+            axum::routing::post(handlers::create_tenant),
+        )
         .route("/admin/backup", axum::routing::post(handlers::backup))
         .route("/admin/restore", axum::routing::post(handlers::restore))
         .route("/admin/reindex", axum::routing::post(handlers::reindex))
