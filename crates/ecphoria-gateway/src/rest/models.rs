@@ -725,6 +725,15 @@ fn default_audit_since() -> String {
         .to_string()
 }
 
+/// `POST /api/v1/admin/backup?target=…`
+#[derive(Debug, Default, Deserialize)]
+pub struct BackupParams {
+    /// `local` (default) writes under `<data_dir>/backups/`; `s3` additionally ships it to the
+    /// configured bucket and verifies the manifest landed.
+    #[serde(default)]
+    pub target: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -814,13 +823,4 @@ mod tests {
         let req: SearchRequest = serde_json::from_value(json).unwrap();
         assert_eq!(req.k, 10);
     }
-}
-
-/// `POST /api/v1/admin/backup?target=…`
-#[derive(Debug, Default, Deserialize)]
-pub struct BackupParams {
-    /// `local` (default) writes under `<data_dir>/backups/`; `s3` additionally ships it to the
-    /// configured bucket and verifies the manifest landed.
-    #[serde(default)]
-    pub target: Option<String>,
 }
