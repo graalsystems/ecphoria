@@ -64,6 +64,28 @@ cargo run --bin ecphoria-server                           # Run server
 cargo run --bin ecphoria -- status                        # Run CLI
 ```
 
+### No `cargo` on the machine (a CI sandbox, an agent's workspace)
+
+A missing toolchain is not a reason to stop: install it outside the repository. `rust-toolchain.toml` then
+picks the version on the first `cargo` command. The exports are needed again in every new shell.
+
+```bash
+export RUSTUP_HOME="${TMPDIR:-/tmp}/rust/rustup" CARGO_HOME="${TMPDIR:-/tmp}/rust/cargo" \
+  CARGO_TARGET_DIR="${TMPDIR:-/tmp}/target" PATH="${TMPDIR:-/tmp}/rust/cargo/bin:$PATH"
+command -v cargo || (
+  set -e
+  url=https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init
+  dir="${TMPDIR:-/tmp}/rust"; mkdir -p "$dir"; cd "$dir"
+  curl -fsSL "$url" -o rustup-init
+  echo "$(curl -fsSL "$url.sha256" | cut -d' ' -f1)  rustup-init" | sha256sum -c -
+  chmod +x rustup-init
+  ./rustup-init -y -q --no-modify-path --profile minimal --default-toolchain none
+)
+```
+
+Building the whole workspace takes long on two CPUs: check the crate you change first (`cargo test -p <crate>`),
+run long commands in the background with their output in a file, and say which commands you did not run.
+
 ## Coding Conventions
 
 - **Error handling**: `thiserror` for library errors, `anyhow` only in binaries.
