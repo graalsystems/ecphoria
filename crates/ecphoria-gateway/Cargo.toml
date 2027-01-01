@@ -8,7 +8,7 @@ rust-version.workspace = true
 description = "Protocol gateway for the Ecphoria context lake"
 
 [features]
-default = ["agentic", "llm-proxy"]
+default = ["agentic", "llm-proxy", "bundled-duckdb"]
 # Runs, agents, tools, triggers — the REST surface of the agent runtime, the downstream MCP tool
 # gateway, and the MCP tools that drive them. Implies `ecphoria-core/agentic`.
 agentic = ["ecphoria-core/agentic", "ecphoria-cluster/agentic"]
@@ -16,6 +16,8 @@ agentic = ["ecphoria-core/agentic", "ecphoria-cluster/agentic"]
 # with auto-RAG and the semantic response cache. Without it the server makes no outbound completion
 # call on behalf of a client.
 llm-proxy = []
+# Forwarded to `ecphoria-core`, the only crate that declares it. See there.
+bundled-duckdb = ["ecphoria-core/bundled-duckdb", "ecphoria-cluster/bundled-duckdb"]
 
 [dependencies]
 ecphoria-core = { workspace = true, default-features = false }

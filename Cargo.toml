@@ -58,12 +58,10 @@ pgwire = { version = "0.28" }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 
 # Database / Storage
-# `json` en plus de `bundled` : l'extension est alors liée statiquement au binaire. Sans
-# elle, DuckDB essaie de la charger dynamiquement au premier `CREATE TABLE`, et sur musl
-# (l'image Alpine) le chargement dynamique n'existe pas — le serveur paniquait au
-# démarrage sur « Extension Autoloading Error … Dynamic loading not supported ». Les
-# images publiées n'auraient jamais démarré.
-duckdb = { version = "1", features = ["bundled", "json"] }
+# No `bundled` / `json` here: `ecphoria-core`'s `bundled-duckdb` feature (default) turns them on, and
+# without it the prebuilt library is linked. Listing either here would force DuckDB's compilation on
+# every build, since `json` in the `duckdb` crate turns `bundled` on. See docs/contributing.md.
+duckdb = { version = "1" }
 rusqlite = { version = "0.43", features = ["bundled"] }
 
 # Vector search

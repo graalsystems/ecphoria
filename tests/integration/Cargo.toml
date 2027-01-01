@@ -11,7 +11,7 @@ name = "ecphoria_integration_tests"
 path = "src/lib.rs"
 
 [features]
-default = ["agentic", "llm-proxy"]
+default = ["agentic", "llm-proxy", "bundled-duckdb"]
 # Mirrors the server's features so `--no-default-features` exercises the memory-only build rather
 # than failing on routes that build does not mount.
 agentic = [
@@ -20,6 +20,12 @@ agentic = [
     "ecphoria-cluster/agentic",
 ]
 llm-proxy = ["ecphoria-gateway/llm-proxy"]
+# Forwarded to every internal crate, down to `ecphoria-core`. See there.
+bundled-duckdb = [
+    "ecphoria-core/bundled-duckdb",
+    "ecphoria-gateway/bundled-duckdb",
+    "ecphoria-cluster/bundled-duckdb",
+]
 
 [dev-dependencies]
 ecphoria-core.workspace = true

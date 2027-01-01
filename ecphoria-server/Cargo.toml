@@ -12,12 +12,12 @@ name = "ecphoria-server"
 path = "src/main.rs"
 
 [features]
-default = ["agentic", "llm-proxy"]
+default = ["agentic", "llm-proxy", "bundled-duckdb"]
 # The agent runtime end to end: the run ledger and driver in the core, the /runs + /agents routes
 # and the downstream tool gateway in the gateway, the Raft apply of run entries in the cluster, and
 # this binary's dispatcher loop. Drop it for `ecphoria:memory` — a build that holds facts and
 # cannot act on them:
-#   cargo build -p ecphoria-server --release --no-default-features
+#   cargo build -p ecphoria-server --release --no-default-features --features bundled-duckdb
 agentic = [
     "ecphoria-core/agentic",
     "ecphoria-gateway/agentic",
@@ -25,6 +25,13 @@ agentic = [
 ]
 # The OpenAI-/Anthropic-compatible proxy (`/v1/*`) with auto-RAG and the semantic response cache.
 llm-proxy = ["ecphoria-gateway/llm-proxy"]
+# Forwarded down to `ecphoria-core`, the only crate that declares it. Published binaries and images
+# always build with it; without it the binary needs `libduckdb` at run time (docs/contributing.md).
+bundled-duckdb = [
+    "ecphoria-core/bundled-duckdb",
+    "ecphoria-gateway/bundled-duckdb",
+    "ecphoria-cluster/bundled-duckdb",
+]
 # Passthrough to ecphoria-core's optional local ONNX backends (off by default; each pulls a heavy
 # native onnxruntime dep + model download). Build e.g.:
 #   cargo build -p ecphoria-server --release --features embed-local

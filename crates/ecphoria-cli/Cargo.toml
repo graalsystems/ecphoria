@@ -7,6 +7,11 @@ repository.workspace = true
 rust-version.workspace = true
 description = "CLI administration tool for Ecphoria"
 
+[features]
+default = ["bundled-duckdb"]
+# Forwarded to `ecphoria-core`, the only crate that declares it. See there.
+bundled-duckdb = ["ecphoria-core/bundled-duckdb"]
+
 [[bin]]
 name = "ecphoria"
 path = "src/main.rs"
