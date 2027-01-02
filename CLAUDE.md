@@ -84,6 +84,29 @@ command -v cargo || (
 )
 ```
 
+Compiling the bundled DuckDB takes more than an hour on two CPUs. Link the prebuilt library instead: GitHub
+serves it, so `install.duckdb.org` need not be reachable. `protobuf-src` also needs `cmake`.
+
+```bash
+export DUCKDB_LIB_DIR="${TMPDIR:-/tmp}/duckdb" PATH="$HOME/.local/bin:$PATH"
+export DUCKDB_INCLUDE_DIR="$DUCKDB_LIB_DIR" LD_LIBRARY_PATH="$DUCKDB_LIB_DIR"
+command -v cmake || pip3 install --user cmake || pip3 install --user --break-system-packages cmake
+[ -f "$DUCKDB_LIB_DIR/libduckdb.so" ] || (
+  set -e
+  # The version `libduckdb-sys` pins in Cargo.lock (1.20000.x is 2.0.0). Change both lines together.
+  url=https://github.com/duckdb/duckdb/releases/download/v2.0.0/duckdb-shared-libs-linux-amd64.tar.gz
+  sum=993ad89e7dfca66cd6da994c2cad090c2fc160ddf9f550498a098ab4bb13cfb1
+  mkdir -p "$DUCKDB_LIB_DIR"; cd "$DUCKDB_LIB_DIR"
+  curl -fsSL "$url" -o duckdb.tar.gz
+  echo "$sum  duckdb.tar.gz" | sha256sum -c -
+  tar xzf duckdb.tar.gz
+)
+cargo test -p ecphoria-core --no-default-features --features agentic       # core, cluster
+cargo test -p ecphoria-gateway --no-default-features --features agentic,llm-proxy   # gateway, server
+```
+
+Every `cargo` command needs these flags: one without them compiles the bundled DuckDB. CI tests the bundled build.
+
 Building the whole workspace takes long on two CPUs: check the crate you change first (`cargo test -p <crate>`),
 run long commands in the background with their output in a file, and say which commands you did not run.
 
