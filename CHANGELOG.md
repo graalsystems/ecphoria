@@ -2,6 +2,12 @@
 
 All notable changes to Ecphoria will be documented in this file.
 
+## [Unreleased]
+
+### Features
+
+- *(server)* The server crate now also exports a library (`ecphoria_server`): `run(modules)` is what the binary does, and a compiled-in `Module` can add routes under `/api/v1/modules/<name>` (behind the same authentication, tenant, rate-limit and audit layers), start background work after the engine is ready, and stop with the server. A module that fails to start stops the server from starting. `GET /health` lists the modules (no key when there is none). A run without module behaves as before. See `docs/modules.md`.
+
 ## [0.3.3] - 2026-12-17
 
 ### Bug Fixes

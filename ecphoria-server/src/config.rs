@@ -6,7 +6,7 @@ use ecphoria_gateway::rest::ui::UiConfig;
 use ecphoria_gateway::server::GatewayConfig;
 use serde::Deserialize;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ServerConfig {
     /// Core sub-configs addressable at the top level as documented, e.g.
     /// `ECPHORIA_STORAGE__DATA_DIR` / `ECPHORIA_EMBEDDING__PROVIDER` (not `ECPHORIA_CORE__STORAGE__…`).

@@ -324,6 +324,7 @@ pub(crate) fn cluster_write_error(e: ecphoria_cluster::Error) -> Response {
 pub async fn health(
     State(engine): State<Arc<EcphoriaEngine>>,
     cluster: Option<Extension<super::routes::ClusterHandle>>,
+    modules: Option<Extension<super::routes::ModuleList>>,
 ) -> Json<HealthResponse> {
     let episodic_ok = engine.check_episodic().await;
     let state_ok = engine.check_state().await;
@@ -354,6 +355,7 @@ pub async fn health(
             },
             raft: raft_status,
         },
+        modules: modules.map(|Extension(m)| m.0.as_ref().clone()),
     })
 }
 
@@ -1778,7 +1780,9 @@ pub(crate) fn echo_memory(
     serde_json::to_value(m).unwrap_or_default()
 }
 
-pub(crate) fn effective_tenant(
+/// The tenant a request acts for: the credential's own first, else the `X-Ecphoria-Tenant` header.
+/// Public so an add-on module does not rewrite the rule.
+pub fn effective_tenant(
     auth: &Option<Extension<crate::auth::middleware::AuthContext>>,
     header: &Option<Extension<TenantHeader>>,
 ) -> Option<String> {

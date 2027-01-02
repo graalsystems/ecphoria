@@ -7,6 +7,16 @@ pub struct HealthResponse {
     pub status: String,
     pub version: String,
     pub subsystems: SubsystemHealth,
+    /// The add-on modules compiled into this server, in registration order. Omitted when there is
+    /// none, so the body of a server without module is unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modules: Option<Vec<ModuleInfo>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ModuleInfo {
+    pub name: String,
+    pub version: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -752,6 +762,7 @@ mod tests {
                 },
                 raft: None,
             },
+            modules: None,
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["status"], "ok");
@@ -777,6 +788,7 @@ mod tests {
                     status: "ok".into(),
                 }),
             },
+            modules: None,
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["status"], "degraded");

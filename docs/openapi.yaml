@@ -124,8 +124,22 @@ paths:
   /health:
     get:
       summary: Liveness + subsystem health
+      description: Lists the add-on modules (`modules`, registration order) when the server has any; the key is absent otherwise. Their routes live under `/api/v1/modules/{name}/`.
       security: []
-      responses: { '200': { description: OK } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string }
+                  version: { type: string }
+                  subsystems: { type: object }
+                  modules:
+                    type: array
+                    items: { type: object, properties: { name: { type: string }, version: { type: string } } }
   /ready:
     get:
       summary: Readiness probe
