@@ -35,6 +35,11 @@ Response:
 }
 ```
 
+When the server was started with add-on modules, the body also lists them in registration order
+(`"modules": [{"name": "example", "version": "0.1.0"}]`); the key is absent otherwise. A module's
+routes live under `/api/v1/modules/<name>/` and follow the authentication, rate-limit and audit
+rules of every `/api/v1` route; see [modules.md](modules.md).
+
 ### Prometheus Metrics
 
 ```

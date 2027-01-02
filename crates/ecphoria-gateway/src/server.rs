@@ -316,6 +316,20 @@ impl GatewayServer {
         prometheus: Option<PrometheusHandle>,
         coordinator: Option<Arc<tokio::sync::RwLock<ClusterCoordinator>>>,
     ) -> Result<Self> {
+        Self::start_with_modules(engine, config, prometheus, coordinator, Vec::new()).await
+    }
+
+    /// [`GatewayServer::start`] with add-on modules: each module's router is mounted at
+    /// `/api/v1/modules/<name>`, behind the same layers as the built-in routes, and listed by
+    /// `GET /health`. A module whose routes cannot be mounted fails the start before any listener
+    /// is bound.
+    pub async fn start_with_modules(
+        engine: Arc<EcphoriaEngine>,
+        config: GatewayConfig,
+        prometheus: Option<PrometheusHandle>,
+        coordinator: Option<Arc<tokio::sync::RwLock<ClusterCoordinator>>>,
+        modules: Vec<crate::rest::ModuleRoutes>,
+    ) -> Result<Self> {
         // A mistyped `[ui]` theme must stop the server, not silently serve the default look.
         crate::rest::ui::UiAssets::load(&config.ui).map_err(crate::Error::Rest)?;
 
@@ -481,13 +495,15 @@ impl GatewayServer {
         // they need auth applied explicitly rather than inheriting it).
         let raft_auth = auth_state.clone();
 
-        let mut app = crate::rest::router_with_engine_and_auth(
+        let mut app = crate::rest::router_with_engine_auth_and_modules(
             engine.clone(),
             auth_state,
             cluster_state,
             shard_state,
             &config,
-        );
+            modules,
+        )
+        .map_err(|e| crate::Error::Rest(e.to_string()))?;
 
         if let Some(handle) = prometheus {
             app = app.route(

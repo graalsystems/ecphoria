@@ -55,6 +55,10 @@ pub fn router_with_engine(engine: Arc<EcphoriaEngine>) -> Router {
     )
 }
 
+/// The modules mounted on this router, for `GET /health`.
+#[derive(Clone)]
+pub struct ModuleList(pub Arc<Vec<super::models::ModuleInfo>>);
+
 /// Build the full REST API router with optional auth, cluster, and shard-routing middleware.
 pub fn router_with_engine_and_auth(
     engine: Arc<EcphoriaEngine>,
@@ -63,6 +67,34 @@ pub fn router_with_engine_and_auth(
     shard_state: Option<crate::cluster::shard_route::ShardRoutingState>,
     config: &crate::server::GatewayConfig,
 ) -> Router {
+    router_with_engine_auth_and_modules(
+        engine,
+        auth_state,
+        cluster_state,
+        shard_state,
+        config,
+        Vec::new(),
+    )
+    .expect("mounting no module cannot fail")
+}
+
+/// [`router_with_engine_and_auth`] with add-on module routers mounted at
+/// `/api/v1/modules/<name>`, inside the layered `/api/v1` router (see [`super::modules`]).
+pub fn router_with_engine_auth_and_modules(
+    engine: Arc<EcphoriaEngine>,
+    auth_state: Option<crate::auth::middleware::AuthState>,
+    cluster_state: Option<crate::cluster::leader_forward::ClusterState>,
+    shard_state: Option<crate::cluster::shard_route::ShardRoutingState>,
+    config: &crate::server::GatewayConfig,
+    modules: Vec<super::modules::ModuleRoutes>,
+) -> Result<Router, super::modules::ModuleMountError> {
+    let module_list: Vec<super::models::ModuleInfo> = modules
+        .iter()
+        .map(|m| super::models::ModuleInfo {
+            name: m.name.clone(),
+            version: m.version.clone(),
+        })
+        .collect();
     // Public routes (no auth required) — health/ready need engine state
     let cluster_handle = cluster_state
         .as_ref()
@@ -109,6 +141,10 @@ pub fn router_with_engine_and_auth(
     // If cluster mode, provide the coordinator as an optional extension
     if let Some(handle) = cluster_handle {
         health_routes = health_routes.layer(axum::Extension(handle));
+    }
+
+    if !module_list.is_empty() {
+        health_routes = health_routes.layer(axum::Extension(ModuleList(Arc::new(module_list))));
     }
 
     let mut app = health_routes;
@@ -357,6 +393,10 @@ pub fn router_with_engine_and_auth(
     // Agent routes join the chain before the state is attached — see `agent_routes`.
     let mut api_routes = agent_routes(api_routes).with_state(engine.clone());
 
+    // Add-on modules join before any layer below, so the tenant, leader-forward, shard-route and
+    // auth layers wrap every path under their prefix.
+    api_routes = super::modules::mount_modules(api_routes, modules)?;
+
     // Keep a handle so MCP + LLM-proxy routes can be authenticated too.
     let protocol_auth = auth_state.clone();
 
@@ -569,13 +609,13 @@ pub fn router_with_engine_and_auth(
     };
 
     // Global middleware stack (applied bottom-up)
-    with_request_timeouts(
+    Ok(with_request_timeouts(
         app.layer(axum::middleware::from_fn(request_id_middleware))
             .layer(DefaultBodyLimit::max(MAX_BODY_SIZE)),
         RequestTimeouts::from_config(config),
     )
     .layer(TraceLayer::new_for_http())
-    .layer(cors)
+    .layer(cors))
 }
 
 /// The two request deadlines (`gateway.request_timeout_secs`, `gateway.documents_timeout_secs`).

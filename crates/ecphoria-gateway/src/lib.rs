@@ -14,6 +14,8 @@ pub mod server;
 pub mod tls;
 
 pub use error::{Error, Result};
+pub use rest::handlers::{effective_tenant, TenantHeader};
+pub use rest::{ModuleMountError, ModuleRoutes};
 pub use server::GatewayServer;
 
 #[cfg(test)]
