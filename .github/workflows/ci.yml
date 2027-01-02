@@ -82,12 +82,27 @@ jobs:
       # `ecphoria:memory` is a published image, so its build has to keep working. The failure mode
       # this catches is silent: a memory path that starts calling into the agent runtime compiles
       # fine by default and only breaks here.
-      - run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
-      - run: cargo test --workspace --no-default-features
+      # `bundled-duckdb` because the published image carries the bundled DuckDB: without it, this job
+      # would test another library than the one that ships (docs/editions.md).
+      - run: cargo clippy --workspace --all-targets --no-default-features --features bundled-duckdb -- -D warnings
+      - run: cargo test --workspace --no-default-features --features bundled-duckdb
       # Each feature on its own: a build with the proxy but no runtime (and the reverse) is a
       # combination an operator can ask for, so it must compile.
-      - run: cargo check -p ecphoria-server --no-default-features --features agentic
-      - run: cargo check -p ecphoria-server --no-default-features --features llm-proxy
+      - run: cargo check -p ecphoria-server --no-default-features --features bundled-duckdb,agentic
+      - run: cargo check -p ecphoria-server --no-default-features --features bundled-duckdb,llm-proxy
+
+  prebuilt-duckdb:
+    name: Tests against the prebuilt DuckDB
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # The build for a machine too small to compile DuckDB (docs/contributing.md). Nothing published
+      # is built this way, so nothing else would notice it break. First, which DuckDB each build
+      # links (no compile); then the command the documentation gives.
+      - run: scripts/check-duckdb-features.sh
+      - run: cargo test --workspace --no-default-features --features agentic,llm-proxy
 
   test:
     name: Test
