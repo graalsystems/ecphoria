@@ -71,6 +71,8 @@ A module is a compiled-in value implementing the `Module` trait: `name`, `versio
 - In cluster mode, module routes are forwarded by method, but writes a module makes through the
   engine are node-local (they do not go through Raft). Documented limit, not solved here.
 - A run without module is unchanged: no `modules` key in `/health`, no extra metric, the same
-  stop order.
+  stop order. One deliberate difference: shutdown now runs every step even when one fails (a
+  coordinator error used to skip the gateway shutdown and the index persist) and returns the first
+  error at the end.
 - Not covered: PG-wire, gRPC and MCP extensions, module-specific configuration, hot reload,
   ordering between modules, start deadlines.
