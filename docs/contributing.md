@@ -62,8 +62,8 @@ make test-prebuilt
 
 - **Network, once.** `libduckdb-sys` (`download-lib`) downloads `libduckdb` from the DuckDB release
   it pins into `target/duckdb-download/`, beside the profile directory, and reuses it after that.
-  The download host is pinned by the crate and the crate checks no checksum, so this path is for
-  your own machine only.
+  The download host is pinned by the crate and the crate checks no checksum, so use this path to run
+  tests, never for something you publish. CI runs the suite this way, in a job that publishes nothing.
 - **Offline, or a library you vetted.** Set `DUCKDB_LIB_DIR` (and `DUCKDB_INCLUDE_DIR`) to a folder
   holding `libduckdb` and `duckdb.h`, and `LD_LIBRARY_PATH` to the same folder. Nothing is downloaded.
 - **Run time.** A binary built this way needs `libduckdb` at run time. `cargo run` and `cargo test`

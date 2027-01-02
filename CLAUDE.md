@@ -58,8 +58,9 @@ cargo clippy --workspace --all-targets -- -D warnings   # Lint
 cargo test --workspace                                  # All tests (~474 tests)
 cargo test -p ecphoria-core                               # Single crate tests
 cargo build --release                                   # Release build (everything)
-cargo build --release --no-default-features              # Memory-only build (docs/editions.md)
-cargo test --workspace --no-default-features             # …and its tests
+cargo build --release --no-default-features --features bundled-duckdb   # Memory-only build (docs/editions.md)
+cargo test --workspace --no-default-features --features bundled-duckdb  # …and its tests
+make test-prebuilt                                      # All tests without compiling DuckDB (docs/contributing.md)
 cargo run --bin ecphoria-server                           # Run server
 cargo run --bin ecphoria -- status                        # Run CLI
 ```
