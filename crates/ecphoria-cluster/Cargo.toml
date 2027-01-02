@@ -8,11 +8,13 @@ rust-version.workspace = true
 description = "Distributed clustering for the Ecphoria context lake"
 
 [features]
-default = ["agentic"]
+default = ["agentic", "bundled-duckdb"]
 # Apply agent-run log entries. The `AppRequest` variants exist either way — they are the wire
 # format, and removing them would shift MessagePack's positional encoding — but a node built
 # without this has no ledger to apply them to and skips them with a warning.
 agentic = ["ecphoria-core/agentic"]
+# Forwarded to `ecphoria-core`, the only crate that declares it. See there.
+bundled-duckdb = ["ecphoria-core/bundled-duckdb"]
 
 [dependencies]
 ecphoria-core.workspace = true

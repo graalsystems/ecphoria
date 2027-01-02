@@ -55,13 +55,17 @@ why a new endpoint is missing.
 cargo install cargo-release git-cliff   # once
 
 make check && make test                 # fmt, clippy, tests
-cargo test --workspace --no-default-features   # the memory-only edition too
+cargo test --workspace --no-default-features --features bundled-duckdb   # the memory-only edition too
 make versions
 
 cargo release 0.2.0                     # bumps, regenerates CHANGELOG.md, commits, tags — locally
 git show                                # read what it did
 git push && git push --tags             # this is what starts the release workflow
 ```
+
+The memory-only line names `bundled-duckdb` because `--no-default-features` alone now links the
+prebuilt DuckDB library, not the bundled one the published image carries (see
+[editions](editions.md#why---features-bundled-duckdb)).
 
 `cargo release` is configured in [`release.toml`](../release.toml) not to push: pushing the tag is
 what triggers the build, so it stays a deliberate step taken once the working tree is what you meant

@@ -16,7 +16,9 @@ cd ecphoria
 cargo build
 ```
 
-First build takes several minutes (DuckDB and USearch compile from source).
+First build takes several minutes (DuckDB and USearch compile from source). On a machine that
+cannot compile DuckDB, [run the tests against a prebuilt DuckDB](#run-the-tests-against-a-prebuilt-duckdb)
+instead.
 
 ### Disk usage / build artifacts
 
@@ -42,6 +44,40 @@ saturate a disk. Two guardrails keep this in check:
 ```bash
 cargo test --workspace
 ```
+
+#### Run the tests against a prebuilt DuckDB
+
+Compiling the bundled DuckDB is the longest and heaviest part of a build. If your machine is too
+small for it, turn the `bundled-duckdb` feature (on by default) off and the workspace links the
+prebuilt DuckDB library of the same version instead:
+
+```bash
+cargo test --workspace --no-default-features --features agentic,llm-proxy
+# or
+make test-prebuilt
+```
+
+`agentic,llm-proxy` keeps the full edition: `--no-default-features` on its own also drops those two
+(the memory-only build, see [editions](editions.md)). Things to know:
+
+- **Network, once.** `libduckdb-sys` (`download-lib`) downloads `libduckdb` from the DuckDB release
+  it pins into `target/duckdb-download/`, beside the profile directory, and reuses it after that.
+  The download host is pinned by the crate and the crate checks no checksum, so this path is for
+  your own machine only.
+- **Offline, or a library you vetted.** Set `DUCKDB_LIB_DIR` (and `DUCKDB_INCLUDE_DIR`) to a folder
+  holding `libduckdb` and `duckdb.h`, and `LD_LIBRARY_PATH` to the same folder. Nothing is downloaded.
+- **Run time.** A binary built this way needs `libduckdb` at run time. `cargo run` and `cargo test`
+  find it (it is staged in the build output); a binary you copy elsewhere needs `LD_LIBRARY_PATH`.
+- **Same behaviour.** The library is the same DuckDB version, with JSON built in, so JSON
+  functions work with no `INSTALL` or `LOAD`. ICU is statically linked in it as well: a test that
+  depends on the time zone or on collation relies on the library's own ICU data, so say so in the
+  test. `crates/ecphoria-core/tests/duckdb_linkage.rs` checks the version, JSON and which build you
+  got, and runs in both builds.
+- **Published artifacts are bundled.** `cargo test --workspace` and every release binary and image
+  stay bundled (the Alpine image has no prebuilt library for musl). To get a bundled build with
+  `--no-default-features`, add `--features bundled-duckdb`.
+- **Guard.** `scripts/check-duckdb-features.sh` resolves the features of every member (no compile)
+  and fails if any of them would link the wrong DuckDB. Run it after editing a `Cargo.toml`.
 
 ### Run the Server
 

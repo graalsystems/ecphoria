@@ -8,12 +8,21 @@ rust-version.workspace = true
 description = "Core engine for the Ecphoria context lake"
 
 [features]
-default = ["agentic"]
+default = ["agentic", "bundled-duckdb"]
 # The agent runtime: the durable run ledger, the agent driver, HITL approvals, DAG workflows,
 # event triggers and the downstream tool gateway (`engine/agentic.rs`, `runtime/`). On by default.
 # Build without it for a memory-only Ecphoria — no run ledger, no runtime database, no agent loop:
-#   cargo build -p ecphoria-server --no-default-features
+#   cargo build -p ecphoria-server --no-default-features --features bundled-duckdb
 agentic = []
+# Compile DuckDB from source and link it (and its JSON extension) into the binary. On by default, and
+# always on for published binaries and images. Without it the workspace links the prebuilt DuckDB
+# library that `libduckdb-sys` downloads at build time (`download-lib`), so a contributor's machine
+# need not compile DuckDB — see docs/contributing.md. This is the only place that turns on
+# `duckdb/bundled` and `duckdb/json`; every other crate forwards this feature.
+# `json` is linked statically because musl (the Alpine image) cannot load extensions dynamically:
+# DuckDB would try to autoload it on the first `CREATE TABLE` and the server would panic at start.
+# In the `duckdb` crate `json` turns `bundled` on, so it must not be listed anywhere else.
+bundled-duckdb = ["duckdb/bundled", "duckdb/json"]
 # Local ONNX cross-encoder reranker (bge-reranker via fastembed/ort). Off by default — pulls a heavy
 # native onnxruntime dependency and downloads model weights on first use.
 rerank-local = ["dep:fastembed"]

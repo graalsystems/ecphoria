@@ -29,17 +29,30 @@ Both images are built from the same Dockerfile, signed with cosign and carry an 
 
 ```bash
 cargo build --release --bin ecphoria-server                       # full
-cargo build --release --bin ecphoria-server --no-default-features # memory only
+cargo build --release --bin ecphoria-server --no-default-features --features bundled-duckdb # memory only
 
 docker build -t ecphoria:full .
+# The Dockerfile adds --features bundled-duckdb itself, so the image is always bundled.
 docker build -t ecphoria:memory --build-arg FEATURES=--no-default-features .
 ```
 
 The two features are independent, so an intermediate build is available if you want one:
 
 ```bash
-cargo build --release --bin ecphoria-server --no-default-features --features llm-proxy
+cargo build --release --bin ecphoria-server --no-default-features --features bundled-duckdb,llm-proxy
 ```
+
+### Why `--features bundled-duckdb`
+
+Cargo features are additive, and DuckDB's linkage is one of them. `bundled-duckdb` (on by default)
+compiles DuckDB and its JSON extension into the binary. `--no-default-features` turns it off along
+with `agentic` and `llm-proxy`, so on its own it builds the memory-only shape **against a prebuilt
+`libduckdb`** that must then be present at run time. That is meant for contributors who cannot
+compile DuckDB (see [contributing](contributing.md#run-the-tests-against-a-prebuilt-duckdb)), not
+for anything you ship. Published binaries and both images are always bundled: the Alpine (musl)
+image has no prebuilt library to link and cannot load the JSON extension dynamically. The
+Dockerfile therefore adds `--features bundled-duckdb` whatever `FEATURES` says, and fails the build
+if the result is not statically linked.
 
 ## What a memory-only server does with an agent request
 

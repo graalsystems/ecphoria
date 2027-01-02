@@ -6,11 +6,13 @@ CAP_GB ?= 40
 export CAP_GB
 GUARD  := scripts/target-guard.sh
 
-.PHONY: build test check fmt clippy run guard disk clean clean-all release bench bench-smoke bench-choregos bench-failover versions cluster-up cluster-down cluster-failover cluster-sharded
+.PHONY: build test test-prebuilt check fmt clippy run guard disk clean clean-all release bench bench-smoke bench-choregos bench-failover versions cluster-up cluster-down cluster-failover cluster-sharded
 
 ## Guarded common tasks (auto-clean target/ if it's over the cap, then run cargo).
 build: guard ; cargo build --workspace
 test:  guard ; cargo test --workspace
+## The whole suite against the prebuilt DuckDB library instead of compiling it (docs/contributing.md).
+test-prebuilt: guard ; cargo test --workspace --no-default-features --features agentic,llm-proxy
 check: guard ; cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings
 release: guard ; cargo build --release --bin ecphoria-server
 run: guard ; cargo run --bin ecphoria-server
